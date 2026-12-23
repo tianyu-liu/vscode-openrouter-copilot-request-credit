@@ -3,7 +3,7 @@
   "displayName": "%displayName%",
   "description": "%description%",
   "l10n": "./l10n",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "tianyu-liu",
   "license": "MIT",
   "repository": {
@@ -82,6 +82,10 @@
       {
         "command": "openrouterCopilot.clearTemplate",
         "title": "%command.clearTemplate.title%"
+      },
+      {
+        "command": "openrouterCopilot.diagnoseKeyStorage",
+        "title": "%command.diagnoseKeyStorage.title%"
       }
     ],
     "menus": {
@@ -97,7 +101,7 @@
         "title": "%config.title%",
         "properties": {
           "openrouterCopilot.creditLimit": {
-            "markdownDeprecationMessage": "%config.connectionScoped.deprecation%",
+            "markdownDeprecationMessage": "%config.localEstimate.deprecation%",
             "type": "number",
             "default": 0,
             "minimum": 0,
@@ -105,7 +109,7 @@
             "description": "%config.creditLimit.description%"
           },
           "openrouterCopilot.creditResetPeriod": {
-            "markdownDeprecationMessage": "%config.connectionScoped.deprecation%",
+            "markdownDeprecationMessage": "%config.localEstimate.deprecation%",
             "type": "string",
             "enum": [
               "daily",
@@ -118,7 +122,7 @@
             "description": "%config.creditResetPeriod.description%"
           },
           "openrouterCopilot.creditIncludeByok": {
-            "markdownDeprecationMessage": "%config.connectionScoped.deprecation%",
+            "markdownDeprecationMessage": "%config.localEstimate.deprecation%",
             "type": "boolean",
             "default": true,
             "scope": "application",
@@ -186,7 +190,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "preview": "npm run compile && node scripts/panel-preview.mjs",
+    "preview": "npm run compile && node scripts/panel-preview-runner.mjs",
     "preview:serve": "node scripts/panel-preview.mjs",
     "package": "vsce package --no-dependencies",
     "test": "npm run compile && node out/test/runTest.js",
@@ -206,7 +210,7 @@
       "serialize-javascript": "^7.1.3"
     },
     "@vscode/vsce": {
-      "minimatch": "^11.0.1"
+      "minimatch": "^11.0.10"
     }
   }
 }

@@ -2,5 +2,11 @@
   "workbench.colorCustomizations": {
     "titleBar.activeBackground": "#4d003c",
     "titleBar.inactiveBackground": "#4d003c9c"
+  },
+  "remote.portsAttributes": {
+    "8765": {
+      "label": "OpenRouter panel preview",
+      "onAutoForward": "notify"
+    }
   }
 }

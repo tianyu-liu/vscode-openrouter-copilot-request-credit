@@ -89,16 +89,21 @@ false`) and whose contribution points are all in `SESSIONS_WINDOW_ALLOWED_CONTRI
 `main` and contributes `languageModelChatProviders`, so it is refused there. **Do not add either opt-in
 unless the user asks** — it addresses only the local case and adds a proposed-API dependency.
 
-**Upstream, not our defect:** microsoft/vscode#332085 (primary; OPEN, milestone Backlog), #339228
-(closed as its duplicate), #325738, #329815, #333016 (also reproduces in a Dev Container). Peer
-extension `mfenderov/opencode-copilot-sync` documents the same limitation and links #332085. It
-affects **every** BYOK/custom-endpoint provider, because the bridge — not the provider — is what is
-unavailable on the remote path.
+**Upstream status (checked 2026-12-23 on VS Code 1.151.1):** VS Code's legacy **Local harness** is
+deprecated and scheduled for removal in **February 2027**
+([Move from the Local to the Copilot harness](https://code.visualstudio.com/docs/agents/run/move-to-copilot),
+microsoft/vscode#353176). Starting in VS Code 1.150, built-in `chatLanguageModels.json` direct HTTPS
+endpoints gained remote agent-host support via `chat.agentHost.byokModels.directEndpoints.enabled`
+(see [Remote agent sessions](https://code.visualstudio.com/docs/agents/run/remote-agent-sessions)),
+**separate from extension-contributed `LanguageModelChatProvider` providers**. Third-party
+extension providers such as this one remain omitted in remote Copilot-harness sessions
+(microsoft/vscode#348630, #332085, #325738, #333016).
 
-**What still works:** regular Copilot Chat in a WSL window reaches this provider normally; the panel,
-session spend and `session_id` behaviour are unaffected. Only the agent-host/SDK model list is short
-of it. Working route today: a **local Windows** window, `chat.agentHost.byokModels.enabled` on, then a
-full restart.
+**What still works (as of 2026-12-23):** regular Local-harness Copilot Chat in a WSL/remote window
+reaches this provider until the Local harness is removed in February 2027. In the Copilot harness, a
+**local desktop** window with `chat.agentHost.byokModels.enabled` enabled (after restart) reaches this
+provider via the renderer bridge, without chat IDs / `session_id` attribution and without Agents
+window support.
 
 **Contrast (why assets look more consistent than models):** customization is handed to the agent host
 as a **list** — `skillDirectories`, `skillReadRoots`, `selectedCapabilityRoots` keyed by

@@ -2,13 +2,11 @@
 // can be inspected, reviewed, and iterated on without installing the VSIX or
 // reloading the VS Code extension host.
 //
-//   npm run preview         # compile, then serve http://127.0.0.1:8765
+//   npm run preview         # compile, watch and serve http://127.0.0.1:8765
 //   npm run preview:serve   # serve only (pair with `npm run watch`)
 //
-// The server re-reads out/panel.js on every request and the page polls
-// /__mtime, so after a `tsc` rebuild (or `npm run watch`) a plain browser
-// refresh shows the new markup and styles. Data is a fixed, representative
-// fixture set covering Settings and named connection tabs; edit buildFixtures() below to change it.
+// The server re-reads out/panel.js on every request and the page reloads
+// when the compiled JavaScript changes. Fixtures contain no real credentials.
 //
 // The `vscode` module is stubbed (a recursive proxy) so out/panel.js can be
 // required in Node, the webview CSP is stripped, and a small theme shim
@@ -18,16 +16,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const outDir = path.join(root, 'out');
 const require = createRequire(import.meta.url);
+const bootId = randomUUID();
 
 const port = Number(process.env.PANEL_PREVIEW_PORT || process.argv[2] || 8765);
 
 const CJS_MODULE = require('node:module');
-const originalLoad = CJS_MODULE._load;
 
 function anyValue() {
     const fn = function () {
@@ -51,13 +50,6 @@ function anyValue() {
 
 const vscodeStub = new Proxy({ env: { language: 'en' } }, { get: (target, key) => target[key] ?? anyValue() });
 
-CJS_MODULE._load = function (request, parent, isMain) {
-    if (request === 'vscode') {
-        return vscodeStub;
-    }
-    return originalLoad.apply(this, arguments);
-};
-
 const THEME_SHIM = `
 <style>
     :root {
@@ -71,10 +63,12 @@ const THEME_SHIM = `
         --vscode-input-background: #ffffff;
         --vscode-input-foreground: #1f1f1f;
         --vscode-input-border: #c8c8c8;
+        --vscode-input-placeholderForeground: #777777;
         --vscode-dropdown-background: #ffffff;
         --vscode-dropdown-foreground: #1f1f1f;
         --vscode-dropdown-border: #c8c8c8;
         --vscode-button-background: #0078d4;
+        --vscode-button-border: transparent;
         --vscode-button-foreground: #ffffff;
         --vscode-button-hoverBackground: #0066b4;
         --vscode-button-secondaryBackground: #e5e5e5;
@@ -88,34 +82,68 @@ const THEME_SHIM = `
         --vscode-inputValidation-errorBorder: rgba(255, 0, 0, 0.4);
     }
     body { background: #ffffff; }
+    html[data-preview-theme="dark"] {
+        --vscode-foreground: #cccccc; --vscode-descriptionForeground: #aaa;
+        --vscode-panel-border: #555; --vscode-focusBorder: #007fd4;
+        --vscode-input-background: #3c3c3c; --vscode-input-foreground: #eee; --vscode-input-border: #666;
+        --vscode-input-placeholderForeground: #aaa;
+        --vscode-dropdown-background: #3c3c3c; --vscode-dropdown-foreground: #eee; --vscode-dropdown-border: #666;
+        --vscode-button-secondaryBackground: #454545; --vscode-button-secondaryForeground: #eee;
+        --vscode-button-secondaryHoverBackground: #555; --vscode-toolbar-hoverBackground: #444;
+        --vscode-errorForeground: #f48771; --vscode-charts-green: #89d185;
+    }
+    html[data-preview-theme="dark"] body { background: #1e1e1e; }
 </style>`;
 
-const LIVE_RELOAD_SCRIPT = `
+function stampedLiveReload(stamp) {
+    return `
 <script>
     (function () {
-        var seen = null;
+        var seen = ${JSON.stringify(stamp)};
         setInterval(function () {
             fetch('/__mtime')
-                .then(function (r) { return r.text(); })
+                .then(function (r) { return r.ok ? r.text() : null; })
                 .then(function (t) {
-                    if (seen === null) { seen = t; }
-                    else if (seen !== t) { location.reload(); }
+                    if (t !== null && seen !== t) { location.reload(); }
                 })
                 .catch(function () {});
         }, 800);
     })();
 </script>`;
+}
 
-const HARNESS = `
+const renderHarness = (connectionId) => `
 <script>
+    const previewUrl = new URL(location.href);
+    document.documentElement.dataset.previewTheme = previewUrl.searchParams.get('theme') === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.previewWidth = previewUrl.searchParams.get('width') === 'narrow' ? 'narrow' : 'desktop';
+    const previewConnection = ${JSON.stringify(connectionId)};
+    const previewSnapshotKey = 'panelPreviewFields:' + previewConnection;
     window.acquireVsCodeApi = () => ({
-        getState: () => JSON.parse(sessionStorage.getItem('panelPreviewState') || '{}'),
+        getState: () => {
+            const state = JSON.parse(sessionStorage.getItem('panelPreviewState') || '{}');
+            delete state.pendingConnectionId;
+            delete state.requestedConnectionId;
+            const requested = previewUrl.searchParams.get('tab');
+            const previous = sessionStorage.getItem('panelPreviewRequestedTab');
+            if (requested && requested !== previous) {
+                state.activeTab = requested === 'settings' ? 'tab-settings' : 'tab-connection-' + encodeURIComponent(previewConnection);
+            }
+            sessionStorage.setItem('panelPreviewRequestedTab', requested || '');
+            if (!state.activeTab) state.activeTab = 'tab-connection-' + encodeURIComponent(previewConnection);
+            return state;
+        },
         setState: (s) => sessionStorage.setItem('panelPreviewState', JSON.stringify(s)),
         postMessage: (m) => {
             if (m.type === 'selectConnection') {
                 const url = new URL(location.href);
                 url.searchParams.set('connection', m.connectionId);
-                location.href = url;
+                url.pathname = '/';
+                window.top.location.href = url;
+            } else if (m.type === 'updateConnection' && m.keySaveId) {
+                window.postMessage({
+                    type: 'keySaveResult', connectionId: m.connectionId, keySaveId: m.keySaveId, saved: false,
+                }, location.origin);
             } else if (m.type === 'selectPreset') {
                 window.postMessage({
                     type: 'presetSelectionResult', connectionId: m.connectionId,
@@ -126,15 +154,68 @@ const HARNESS = `
             }
         },
     });
-</script>${LIVE_RELOAD_SCRIPT}`;
+    addEventListener('pagehide', () => {
+        const fields = {};
+        const selector = '.wrap input[id]:not(#key):not([type=password]), .wrap textarea[id], .wrap select[id]:not(#connectionSelect)';
+        document.querySelectorAll(selector)
+            .forEach(el => { fields[el.id] = el.type === 'checkbox' ? el.checked : el.value; });
+        const scrolls = [];
+        document.querySelectorAll('.wrap *').forEach((el, index) => {
+            if (el.scrollLeft || el.scrollTop) scrolls.push([index, el.scrollLeft, el.scrollTop]);
+        });
+        sessionStorage.setItem(previewSnapshotKey, JSON.stringify({ fields, scrolls, x: scrollX, y: scrollY }));
+    });
+    addEventListener('DOMContentLoaded', () => {
+        const snapshot = JSON.parse(sessionStorage.getItem(previewSnapshotKey) || '{}');
+        for (const [id, value] of Object.entries(snapshot.fields || {})) {
+            if (id === 'connectionSelect' || id === 'key') continue;
+            const el = document.getElementById(id);
+            if (!el || el.type === 'password') continue;
+            if (el.type === 'checkbox') el.checked = value; else el.value = value;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        requestAnimationFrame(() => {
+            const elements = document.querySelectorAll('.wrap *');
+            for (const [index, x, y] of snapshot.scrolls || []) if (elements[index]) {
+                elements[index].scrollLeft = x; elements[index].scrollTop = y;
+            }
+            if (typeof snapshot.y === 'number') scrollTo(snapshot.x || 0, snapshot.y);
+        });
+    });
+</script>`;
 
-function injectPreviewHarness(html) {
-    return html
-        .replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, '')
-        .replace('<head>', `<head>${THEME_SHIM}${HARNESS}`);
+function renderShell(options, search) {
+    const select = (name, label, values) => `<label>${label} <select name="${name}">${values.map(([value, text]) =>
+        `<option value="${value}"${options[name] === value ? ' selected' : ''}>${text}</option>`).join('')}</select></label>`;
+    const toolbar = options.toolbar === '0' ? '' : `<aside id="preview-toolbar" aria-label="Preview controls">
+        <strong>Preview only</strong>
+        ${select('connection', 'Connection', [['personal', 'OpenRouter: RC'], ['work', 'OpenRouter: RC1']])}
+        ${select('scenario', 'Budget', [['multiple', 'Member and key guardrails'], ['all', 'All levels'],
+            ['defaults', 'Workspace key default'], ['uncapped', 'Uncapped'], ['unknown', 'Unknown']])}
+        ${select('theme', 'Theme', [['light', 'Light'], ['dark', 'Dark']])}
+        ${select('width', 'Width', [['desktop', 'Desktop'], ['narrow', 'Narrow (390px)']])}
+        <span class="preview-note">Synthetic data; actions do not save.</span>
+        <a href="/model-info">Model info</a></aside>`;
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Panel preview</title><style>
+        * { box-sizing: border-box; } body { margin: 0; height: 100vh; display: flex; flex-direction: column;
+            font: 13px system-ui, sans-serif; background: #777; }
+        #preview-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px;
+            background: #f2f2f2; color: #222; } #preview-toolbar label { display: flex; gap: 4px; align-items: center; }
+        .preview-note { color: #555; } iframe { display: block; flex: 1; min-height: 0; border: 0; background: white;
+            width: ${options.width === 'narrow' ? 'min(390px, 100%)' : '100%'}; margin: 0 auto; }
+        </style></head><body>${toolbar}<iframe title="Extension panel preview" src="/panel${escapeHtml(search)}"></iframe>
+        <script>document.querySelectorAll('#preview-toolbar select').forEach(select => select.addEventListener('change', () => {
+            const url = new URL(location.href); url.searchParams.set(select.name, select.value); location.href = url;
+        }));</script></body></html>`;
 }
 
-function buildFixtures(selectedConnectionId = 'personal') {
+function injectPreviewHarness(html, connectionId, stamp) {
+    return html
+        .replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, '')
+        .replace('<head>', `<head>${THEME_SHIM}${renderHarness(connectionId)}${stampedLiveReload(stamp)}`);
+}
+
+function buildFixtures(selectedConnectionId = 'personal', scenario = 'multiple') {
     const settings = { creditLimit: 10, creditResetPeriod: 'daily', creditIncludeByok: true,
         hideUnavailableModels: true };
     const connections = [
@@ -142,16 +223,33 @@ function buildFixtures(selectedConnectionId = 'personal') {
             enabled: true, revision: 1, settings },
         { id: 'work', name: 'OpenRouter: RC1', kind: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1',
             enabled: true, revision: 1, settings: { ...settings, creditLimit: 50 } },
-        { id: 'local', name: 'Local proxy', kind: 'gateway', baseUrl: 'http://localhost:1234/v1',
-            enabled: true, revision: 1, settings },
-        { id: 'gateway', name: 'Managed proxy', kind: 'gateway', baseUrl: 'https://gateway.example/v1',
-            enabled: true, revision: 1, settings },
     ];
+    const keyBudget = { scope: 'api_key', guardrail_id: 'preview-key', budget_id: null,
+        limit_usd: 20, spend_usd: 0.42, remaining_usd: 19.58, reset_interval: 'daily',
+        resets_at: '2026-11-26T00:00:00Z', include_byok: false };
+    const memberBudget = { scope: 'member', guardrail_id: 'preview-member', budget_id: null,
+        limit_usd: 50, spend_usd: 42.5, remaining_usd: 7.5, reset_interval: 'weekly',
+        resets_at: '2026-11-30T00:00:00Z', include_byok: true };
+    const workspaceDaily = { scope: 'workspace', guardrail_id: null, budget_id: 'preview-workspace-day',
+        limit_usd: 75, spend_usd: 12.5, remaining_usd: 62.5, reset_interval: 'daily',
+        resets_at: '2026-11-26T00:00:00Z', include_byok: true };
+    const workspaceMonthly = { scope: 'workspace', guardrail_id: null, budget_id: 'preview-workspace-month',
+        limit_usd: 300, spend_usd: 90, remaining_usd: 210, reset_interval: 'monthly',
+        resets_at: '2026-12-01T00:00:00Z', include_byok: true };
+    const keyLimit = { scope: 'key_limit', guardrail_id: null, budget_id: null,
+        limit_usd: 30, spend_usd: 12.34, remaining_usd: 17.66, reset_interval: null,
+        resets_at: null, include_byok: false };
+    const budgets = {
+        all: [memberBudget, keyBudget, workspaceDaily, workspaceMonthly, keyLimit],
+        multiple: [{ ...memberBudget, scope: 'workspace_default_member' }, keyBudget],
+        defaults: [{ ...keyBudget, scope: 'workspace_default_key' }],
+        uncapped: [],
+    }[scenario];
     const info = {
         label: 'sk-or-v1-preview',
-        limit: null,
+        limit: scenario === 'all' ? keyLimit.limit_usd : null,
         limit_reset: null,
-        limit_remaining: null,
+        limit_remaining: scenario === 'all' ? keyLimit.remaining_usd : null,
         usage: 12.34,
         usage_daily: 0.42,
         usage_weekly: 3.1,
@@ -161,8 +259,11 @@ function buildFixtures(selectedConnectionId = 'personal') {
         byok_usage_daily: 0.1,
         byok_usage_weekly: 0.5,
         byok_usage_monthly: 1.2,
+        budgets,
+        effective_budget: budgets?.reduce((lowest, budget) =>
+            !lowest || budget.remaining_usd < lowest.remaining_usd ? budget : lowest, null),
     };
-    const accountCredits = { total_credits: 50, total_usage: 12.34 };
+    const accountCredits = scenario === 'multiple' ? undefined : { total_credits: 250, total_usage: 122.55 };
     const template = { preset: 'fast' };
     const presets = [
         { slug: 'fast', name: 'Fast', model: 'openai/gpt-5.6' },
@@ -241,11 +342,6 @@ function buildFixtures(selectedConnectionId = 'personal') {
             updatedAt: 1759569800000,
         },
     ];
-    const localUsage = {
-        paid: 0, openRouter: 0, upstream: 0, costUnavailable: true,
-        promptTokens: 1536, completionTokens: 256, cachedTokens: 512, calls: 2,
-        byok: false, updatedAt: 1759569800000,
-    };
     return {
         connections,
         selectedConnectionId,
@@ -254,17 +350,13 @@ function buildFixtures(selectedConnectionId = 'personal') {
         resetPeriod: 'daily',
         includeByok: true,
         refreshIntervalMinutes: 5,
-        fetchedAt: ['local', 'gateway'].includes(selectedConnectionId) ? undefined : new Date(1759570000000),
-        maskedKey: selectedConnectionId === 'local' ? undefined
-            : selectedConnectionId === 'gateway' ? 'gateway-preview...1234' : 'sk-or-v1-preview...1234',
+        fetchedAt: new Date('2026-11-25T12:00:00Z'),
+        maskedKey: 'sk-or-v1-preview...1234',
         accountCredits,
-        template: ['local', 'gateway'].includes(selectedConnectionId) ? { temperature: 0.2 } : template,
-        presets: ['local', 'gateway'].includes(selectedConnectionId) ? undefined : presets,
-        presetConfig: ['local', 'gateway'].includes(selectedConnectionId) ? undefined : presetConfig,
-        sessions: selectedConnectionId === 'local' ? [{
-            ...localUsage, sessionId: 'copilot-chat:local-preview', title: 'Local coding session',
-            routes: [{ ...localUsage, provider: 'Local', model: 'local-model' }],
-        }] : sessions,
+        template,
+        presets,
+        presetConfig,
+        sessions,
         settings: {
             sanitizeBase64Content: true,
             hideUnavailableModels: true,
@@ -281,7 +373,15 @@ function freshRequire(relative) {
             delete require.cache[key];
         }
     }
-    return require(path.join(outDir, relative));
+    const originalLoad = CJS_MODULE._load;
+    CJS_MODULE._load = function (request, ...rest) {
+        return request === 'vscode' ? vscodeStub : originalLoad.call(this, request, ...rest);
+    };
+    try {
+        return require(path.join(outDir, relative));
+    } finally {
+        CJS_MODULE._load = originalLoad;
+    }
 }
 
 // A representative catalog exercising buildModelInfo's branches: tiered pricing,
@@ -448,7 +548,7 @@ function markdownToHtml(markdown) {
     return blocks.join('\n');
 }
 
-function renderModelInfoHtml() {
+function renderModelInfoHtml(stamp) {
     const { buildModelInfo, defaultContextCap } = freshRequire('modelInfo.js');
     const cards = buildModelFixtures()
         .map((entry) => {
@@ -497,44 +597,88 @@ function renderModelInfoHtml() {
 <p class="lead">Renders <code>buildModelInfo</code> for representative catalog entries. This is the
 tooltip the model picker shows; <code>picker detail</code> is the one-line detail.</p>
 ${cards}
-${LIVE_RELOAD_SCRIPT}
+${stampedLiveReload(stamp)}
 </body>
 </html>`;
 }
 
-function renderHtml(selectedConnectionId) {
+function renderHtml(selectedConnectionId, scenario, stamp) {
     const { renderPanelHtml } = freshRequire('panel.js');
-    return injectPreviewHarness(renderPanelHtml(buildFixtures(selectedConnectionId)));
+    const html = renderPanelHtml(buildFixtures(selectedConnectionId, scenario));
+    return injectPreviewHarness(html, selectedConnectionId, stamp);
 }
+
+// Both preview entry points and their local runtime dependencies must be ready.
+const requiredOutputs = [
+    'panel.js', 'logic.js', 'modelInfo.js', 'provider.js', 'connections.js',
+    'connectionCredentials.js', 'profileStorage.js', 'storage.js', 'i18n.js',
+];
 
 function outMtime() {
     let latest = 0;
+    const missing = new Set(requiredOutputs);
     for (const file of fs.readdirSync(outDir)) {
         if (file.endsWith('.js')) {
-            latest = Math.max(latest, fs.statSync(path.join(outDir, file)).mtimeMs);
+            const stat = fs.statSync(path.join(outDir, file));
+            if (stat.isFile() && stat.size > 0) missing.delete(file);
+            latest = Math.max(latest, stat.mtimeMs);
         }
     }
-    return String(latest);
+    if (missing.size) return undefined;
+    for (const file of [path.join(root, 'l10n/bundle.l10n.ja.json'), path.join(root, 'l10n/bundle.l10n.zh-cn.json')]) {
+        try { latest = Math.max(latest, fs.statSync(file).mtimeMs); } catch { /* File may be replaced by an editor. */ }
+    }
+    return `${bootId}:${latest}`;
 }
 
-http.createServer((req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
-    if (url.pathname === '/__mtime') {
-        res.writeHead(200, { 'content-type': 'text/plain' });
-        res.end(outMtime());
-        return;
-    }
+function unavailable(res, polling) {
+    res.writeHead(503, {
+        'content-type': polling ? 'text/plain' : 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+    });
+    res.end(polling ? '' : `<!doctype html><title>Building preview</title>
+        <p>Waiting for the preview build…</p>${stampedLiveReload(null)}`);
+}
+
+export function handlePreviewRequest(req, res) {
+    let polling = false;
     try {
-        const html = url.pathname === '/model-info' ? renderModelInfoHtml()
-            : renderHtml(url.searchParams.get('connection') || 'personal');
+        const url = new URL(req.url, 'http://127.0.0.1');
+        polling = url.pathname === '/__mtime';
+        const stamp = outMtime();
+        if (!stamp) return unavailable(res, polling);
+        if (polling) {
+            res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
+            res.end(stamp);
+            return;
+        }
+        const value = (name, allowed, fallback) => allowed.includes(url.searchParams.get(name))
+            ? url.searchParams.get(name) : fallback;
+        const options = {
+            connection: value('connection', ['personal', 'work'], 'personal'),
+            scenario: value('scenario', ['multiple', 'all', 'defaults', 'uncapped', 'unknown'], 'multiple'),
+            theme: value('theme', ['light', 'dark'], 'light'),
+            width: value('width', ['desktop', 'narrow'], 'desktop'),
+            toolbar: url.searchParams.get('toolbar'),
+        };
+        const html = url.pathname === '/model-info' ? renderModelInfoHtml(stamp)
+            : url.pathname === '/panel' ? renderHtml(options.connection, options.scenario, stamp)
+                : renderShell(options, url.search);
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(html);
     } catch (error) {
+        if (error instanceof SyntaxError || error?.code === 'ENOENT' || error?.code === 'MODULE_NOT_FOUND') {
+            return unavailable(res, polling);
+        }
         res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
         res.end(String((error && error.stack) || error));
     }
-}).listen(port, '127.0.0.1', () => {
-    console.log(`Panel preview:  http://127.0.0.1:${port}/`);
-    console.log(`Model info:     http://127.0.0.1:${port}/model-info`);
-    console.log('Live-reloads when out/*.js changes.');
-});
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    http.createServer(handlePreviewRequest).listen(port, '127.0.0.1', () => {
+        console.log(`Panel preview:  http://127.0.0.1:${port}/`);
+        console.log(`Model info:     http://127.0.0.1:${port}/model-info`);
+        console.log('Live-reloads when out/*.js changes.');
+    });
+}

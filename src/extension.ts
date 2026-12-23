@@ -11,6 +11,8 @@ import {
     PanelMessage,
     readConfig,
     renderPanel,
+    renderCreditContent,
+    type CredentialStatus,
     templatePresetSlug,
 } from './panel';
 import { readKey, resolveSecretStorage } from './storage';
@@ -22,6 +24,7 @@ import {
     type ConnectionDefinition, type ConnectionPatch, type ConnectionSettings,
 } from './connections';
 import { ConnectionChatProvider } from './connectionProvider';
+import { CredentialReadError, credentialReadMessage } from './connectionCredentials';
 import { NativeGroupManager } from './nativeGroups';
 
 export { readConfig } from './panel';
@@ -34,7 +37,8 @@ let statusText = '';
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 let panel: vscode.WebviewPanel | undefined;
 type PanelContent = ReturnType<typeof renderPanel>['live'];
-let panelDocument: { id: string; connectionId?: string; layout: string; initial: PanelContent; live: PanelContent } | undefined;
+let panelDocument: { id: string; connectionId?: string; layout: string; initial: PanelContent; live: PanelContent }
+    | undefined;
 const presetSelectionResults = new Map<string | undefined, PanelMessage>();
 let provider: OpenRouterChatProvider | undefined;
 let sessionTitleDir: vscode.Uri | undefined;
@@ -52,19 +56,26 @@ const CONNECTION_MESSAGES = new Set([
     'setConnectionEnabled', 'saveManualModels',
 ]);
 
+interface CredentialIdentity {
+    credentialStatus: CredentialStatus;
+    maskedKey?: string;
+}
+
 interface CreditState {
+    identity?: CredentialIdentity;
     info?: KeyInfo;
     accountCredits?: AccountCredits;
     fetchedAt?: Date;
     error?: string;
-    currentRun?: { controller: AbortController; done: Promise<KeyInfo | undefined> };
+    controller?: AbortController;
+    currentRun?: Promise<KeyInfo | undefined>;
 }
 const connectionCredits = new Map<string, CreditState>();
 
 function creditState(id: string): CreditState {
     let value = connectionCredits.get(id);
     if (!value) {
-        value = {};
+        value = { identity: { credentialStatus: 'pending' } };
         connectionCredits.set(id, value);
     }
     return value;
@@ -137,8 +148,10 @@ function errorMessage(err: unknown): string {
     return message.length > MAX_ERROR_LENGTH ? `${message.slice(0, MAX_ERROR_LENGTH)}\u2026` : message;
 }
 
+let notifyError = (message: string): void => { void vscode.window.showErrorMessage(message); };
+
 function showError(err: unknown): void {
-    vscode.window.showErrorMessage(`${APP_PREFIX}${errorMessage(err)}`);
+    notifyError(`${APP_PREFIX}${errorMessage(err)}`);
 }
 
 function setStatus(
@@ -174,9 +187,7 @@ function updateBudgetStatus(): void {
             descriptions.push(`${connection.name}: ${state.error}`);
             continue;
         }
-        const { creditLimit, creditResetPeriod, creditIncludeByok } = connection.settings;
-        const view = buildStatus(state.info!, creditLimit, creditResetPeriod, creditIncludeByok,
-            state.accountCredits, statusBarBudgetDisplay);
+        const view = buildStatus(state.info!, state.accountCredits, statusBarBudgetDisplay);
         tooltip.appendMarkdown(view.tooltip);
         amounts.push(view.text);
         descriptions.push(`${connection.name}: ${view.text}`);
@@ -235,7 +246,8 @@ async function getJson(url: string, apiKey: string, signal?: AbortSignal, timeou
 
 function asDataObject(json: unknown, endpoint: string): Record<string, unknown> {
     const data = (json as { data?: unknown } | null)?.data;
-    if (typeof json !== 'object' || json === null || typeof data !== 'object' || data === null) {
+    if (typeof json !== 'object' || json === null || Array.isArray(json)
+        || typeof data !== 'object' || data === null || Array.isArray(data)) {
         throw new Error(t('Unexpected response shape from {0}', endpoint));
     }
     return data as Record<string, unknown>;
@@ -261,6 +273,12 @@ export async function sendPanelRefresh(
     if (Object.keys(content).length) await webview.postMessage({ type: 'panelRefresh', documentId, content });
 }
 
+async function replayPanelDocument(webview: Pick<vscode.Webview, 'postMessage'>): Promise<void> {
+    const current = panelDocument;
+    if (!current) return;
+    await sendPanelRefresh(webview, current.id, current.initial, current.live, true);
+}
+
 function finishPanelPresetSelection(connectionId: string | undefined, presetMutationId: string, preset?: string): void {
     const result = { type: 'presetSelectionResult', connectionId, presetMutationId, value: preset };
     presetSelectionResults.set(connectionId, result);
@@ -276,83 +294,118 @@ function finishPanelPresetSelection(connectionId: string | undefined, presetMuta
     void panel?.webview.postMessage(result);
 }
 
-async function updatePanel(
-    secrets: vscode.SecretStorage,
-    info: KeyInfo | undefined,
-    signal?: AbortSignal,
-    storedKey?: string | null
-): Promise<void> {
+function creditOptions(state: CreditState) {
+    return {
+        info: state.info, fetchedAt: state.fetchedAt, accountCredits: state.accountCredits,
+        errorMessage: state.error, ...state.identity,
+    };
+}
+
+// Credit patches never supply a request baseline or wait for preset discovery.
+function publishCredit(id: string | undefined, state: CreditState): void {
+    const current = panelDocument;
+    if (!panel || !current || current.connectionId !== id || selectedConnectionId !== id) return;
+    const previous = current.live;
+    current.live = { ...previous, ...renderCreditContent(creditOptions(state)) };
+    void sendPanelRefresh(panel.webview, current.id, previous, current.live).catch(showError);
+}
+
+function confirmedIdentity(key: string | undefined): CredentialIdentity {
+    return key ? { credentialStatus: 'present', maskedKey: maskKey(key) } : { credentialStatus: 'missing' };
+}
+
+async function connectionKey(id: string): Promise<string | undefined> {
+    try {
+        const key = await registry!.readKey(id);
+        if (!key && registry!.hasCredentialReference(id)) throw new CredentialReadError();
+        return key;
+    } catch (error) {
+        if (error instanceof CredentialReadError) throw error;
+        throw new Error(t('Unable to inspect key storage.'));
+    }
+}
+
+async function updatePanel({ signal, selection, verifiedKey }: {
+    signal?: AbortSignal;
+    selection?: { connection: ConnectionDefinition; identity: CredentialIdentity };
+    verifiedKey?: string;
+} = {}): Promise<void> {
     const targetPanel = panel;
     if (!targetPanel) return;
-    const render = ++panelRenderSeq;
-    const connection = selectedConnection();
+    const render = selection ? panelRenderSeq : ++panelRenderSeq;
+    const connection = selection?.connection ?? selectedConnection();
     const id = connection?.id;
-    const state = id ? creditState(id) : undefined;
+    const state = id ? creditState(id) : legacyCredits;
     const activeProvider = id ? router?.getProvider(id) : provider;
-    const stale = (): boolean => render !== panelRenderSeq || (signal?.aborted ?? false) || panel !== targetPanel
-        || (id !== undefined && (selectedConnectionId !== id || registry?.getOpenRouter(id)?.revision !== connection?.revision));
-    const config = readConfig();
-    const {
-        refreshIntervalMinutes,
-        sanitizeBase64Content,
-        outputReservePercent,
-        outputReserveMinTokens,
-        outputReserveMaxTokens,
-        statusBarBudgetDisplay,
-    } = config;
-    const limit = connection?.settings.creditLimit ?? config.limit;
-    const resetPeriod = connection?.settings.creditResetPeriod ?? config.resetPeriod;
-    const includeByok = connection?.settings.creditIncludeByok ?? config.includeByok;
-    const hideUnavailableModels = connection?.settings.hideUnavailableModels ?? config.hideUnavailableModels;
-    const key = storedKey !== undefined ? storedKey : id ? await registry?.readKey(id)
-        : registry ? undefined : await readKey(secrets);
-    if (stale()) return;
+    if (id && !activeProvider) throw new Error(t('Connection no longer exists.'));
+    const stale = (): boolean => {
+        const changed = id && registry?.getOpenRouter(id)?.revision !== connection?.revision;
+        if (selection) {
+            if (changed || panel !== targetPanel) throw new Error(t('Connection no longer exists.'));
+            return false;
+        }
+        return !!changed || render !== panelRenderSeq || !!signal?.aborted || panel !== targetPanel
+            || selectedConnectionId !== id;
+    };
     const template = await activeProvider?.getTemplate();
     if (stale()) return;
-    const presetsProvider = connection?.enabled === false ? undefined : activeProvider;
-    const presets = presetsProvider ? await presetsProvider.getPresets() : [];
+    const identity = selection?.identity ?? state.identity;
+    const presetsProvider = connection?.enabled !== false && identity?.credentialStatus === 'present'
+        ? activeProvider : undefined;
+    const presets = presetsProvider ? await presetsProvider.getPresets(verifiedKey) : [];
     if (stale()) return;
     const presetSlug = templatePresetSlug(template);
     const presetConfig = presetSlug && presetsProvider
-        ? await presetsProvider.getPresetConfig(presetSlug) : undefined;
+        ? await presetsProvider.getPresetConfig(presetSlug, verifiedKey) : undefined;
     if (stale()) return;
     const sessions = await withSessionTitles(id ? router?.getSessionCosts(id) ?? [] : getSessionCosts());
     if (stale()) return;
+    if (selection) {
+        await extensionState?.update('selectedConnectionId', id);
+        if (stale()) return;
+    }
+    const config = readConfig();
+    const unavailable: CreditState | undefined = selection && identity?.credentialStatus !== 'present' ? {
+        identity: selection.identity,
+        error: identity?.credentialStatus === 'failed' ? t('Refresh failed: {0}', credentialReadMessage()) : undefined,
+    } : undefined;
     const view = renderPanel({
         connections: registry?.list(),
         selectedConnectionId: id,
-        info: state ? state.info : info,
-        limit,
-        resetPeriod,
-        includeByok,
-        refreshIntervalMinutes,
-        fetchedAt: state ? state.fetchedAt : legacyCredits.fetchedAt,
-        maskedKey: key ? maskKey(key) : undefined,
-        accountCredits: state ? state.accountCredits : legacyCredits.accountCredits,
-        errorMessage: state ? state.error : legacyCredits.error,
-        template,
-        presets,
-        presetConfig,
-        sessions,
+        ...creditOptions(unavailable ?? state),
+        ...selection?.identity,
+        refreshIntervalMinutes: config.refreshIntervalMinutes,
+        template, presets, presetConfig, sessions,
         settings: {
-            sanitizeBase64Content,
-            hideUnavailableModels,
-            outputReservePercent,
-            outputReserveMinTokens,
-            outputReserveMaxTokens,
-            statusBarBudgetDisplay,
+            sanitizeBase64Content: config.sanitizeBase64Content,
+            hideUnavailableModels: connection?.settings.hideUnavailableModels ?? config.hideUnavailableModels,
+            outputReservePercent: config.outputReservePercent,
+            outputReserveMinTokens: config.outputReserveMinTokens,
+            outputReserveMaxTokens: config.outputReserveMaxTokens,
+            statusBarBudgetDisplay: config.statusBarBudgetDisplay,
         },
     });
     if (stale()) return;
     const current = panelDocument;
-    if (current?.layout === view.layout) {
+    if (!selection && current?.layout === view.layout) {
         const previous = current.live;
         current.live = view.live;
         await sendPanelRefresh(targetPanel.webview, current.id, previous, view.live);
         return;
     }
-    panelDocument = { id: view.documentId, connectionId: id, layout: view.layout, initial: view.live, live: view.live };
     targetPanel.webview.html = view.html;
+    if (selection) {
+        ++panelRenderSeq;
+        selectedConnectionId = id;
+        provider = activeProvider;
+        if (unavailable) {
+            state.controller?.abort();
+            connectionCredits.set(selection.connection.id, unavailable);
+        } else {
+            state.identity = selection.identity;
+        }
+    }
+    panelDocument = { id: view.documentId, connectionId: id, layout: view.layout, initial: view.live, live: view.live };
 }
 
 export function createPanelDeps(
@@ -360,6 +413,7 @@ export function createPanelDeps(
     prov: Pick<OpenRouterChatProvider, 'setTemplate' | 'clearTemplate' | 'setKey' | 'clearKey'>
 ): PanelDeps {
     return {
+        connectionKind: 'openrouter',
         updateConfig: (key, value) => getConfig().update(key, value, vscode.ConfigurationTarget.Global),
         error: (message) => void vscode.window.showErrorMessage(`${APP_PREFIX}${message}`),
         info: (message) => void vscode.window.showInformationMessage(`${APP_PREFIX}${message}`),
@@ -378,23 +432,30 @@ export function createPanelDeps(
 async function selectConnection(id: string, secrets: vscode.SecretStorage): Promise<void> {
     const connection = registry?.getOpenRouter(id);
     if (!connection) throw new Error(t('Connection no longer exists.'));
-    const previousId = selectedConnectionId;
-    await extensionState?.update('selectedConnectionId', id);
-    selectedConnectionId = id;
-    provider = router?.getProvider(id);
-    ++panelRenderSeq;
+    const targetPanel = panel;
+    let key: string | undefined;
+    let identity: CredentialIdentity;
     try {
-        await updatePanel(secrets, creditState(id).info);
+        key = await connectionKey(id);
+        identity = confirmedIdentity(key);
     } catch (error) {
-        if (selectedConnectionId === id) {
-            selectedConnectionId = previousId;
-            provider = previousId ? router?.getProvider(previousId) : undefined;
-            ++panelRenderSeq;
-            await extensionState?.update('selectedConnectionId', previousId);
-        }
+        if (!(error instanceof CredentialReadError)) throw error;
+        identity = { credentialStatus: 'failed' };
+    }
+    if (!targetPanel || panel !== targetPanel || registry?.getOpenRouter(id)?.revision !== connection.revision) {
+        throw new Error(t('Connection no longer exists.'));
+    }
+    try {
+        await updatePanel({ selection: { connection, identity }, verifiedKey: key });
+    } catch (error) {
+        await extensionState?.update('selectedConnectionId', selectedConnectionId);
         throw error;
     }
-    void refresh(secrets, id).catch(showError);
+    if (!key) {
+        updateBudgetStatus();
+    } else if (!creditState(id).currentRun) {
+        void startRefresh(secrets, id, key).catch(showError);
+    }
 }
 
 export async function updateConnectionWithGroup(
@@ -465,6 +526,7 @@ function createConnectionPanelDeps(secrets: vscode.SecretStorage, id: string | u
         await doRefresh(secrets, requireConnection().id);
     };
     return {
+        connectionKind: id ? store.get(id)?.kind : undefined,
         error: message => void vscode.window.showErrorMessage(`${APP_PREFIX}${message}`),
         info: message => void vscode.window.showInformationMessage(`${APP_PREFIX}${message}`),
         updateConfig: async (key, value) => {
@@ -473,7 +535,7 @@ function createConnectionPanelDeps(secrets: vscode.SecretStorage, id: string | u
                 if (typeof value !== 'boolean') return;
                 await store.setBudgetVisibility(connection.id, value);
                 updateBudgetStatus();
-                await updatePanel(secrets, selectedConnectionId ? creditState(selectedConnectionId).info : undefined);
+                await updatePanel();
                 if (value && connection.enabled && !connectionCredits.get(connection.id)?.info) {
                     await refresh(secrets, connection.id);
                 }
@@ -489,7 +551,7 @@ function createConnectionPanelDeps(secrets: vscode.SecretStorage, id: string | u
         saveTemplate: async raw => requireProvider().setTemplate(raw),
         clearTemplate: async () => {
             await requireProvider().clearTemplate();
-            await updatePanel(secrets, id ? creditState(id).info : undefined);
+            await updatePanel();
         },
         setKey: async value => { await store.storeKey(requireConnection().id, value); },
         clearKey: async () => { await store.clearKey(requireConnection().id); },
@@ -499,6 +561,9 @@ function createConnectionPanelDeps(secrets: vscode.SecretStorage, id: string | u
             }
         },
         finishPresetSelection: (mutationId, preset) => finishPanelPresetSelection(id, mutationId, preset),
+        finishKeySave: (keySaveId, saved) => {
+            void panel?.webview.postMessage({ type: 'keySaveResult', connectionId: id, keySaveId, saved });
+        },
         selectConnection: selected => selectConnection(selected, secrets),
         addConnection: async (input, apiKey) => {
             if (input.kind !== 'openrouter') throw new Error(t('Connection no longer exists.'));
@@ -528,7 +593,7 @@ function createConnectionPanelDeps(secrets: vscode.SecretStorage, id: string | u
             } finally {
                 panel?.reveal();
             }
-            await updatePanel(secrets, selectedConnectionId ? creditState(selectedConnectionId).info : undefined);
+            await updatePanel();
         },
         repairModelGroup: async () => {
             try {
@@ -596,12 +661,15 @@ function openPanel(secrets: vscode.SecretStorage): void {
             void opened.webview.postMessage({ type: 'connectionSelectionFailed', connectionId });
         };
         opened.webview.onDidReceiveMessage((msg) => {
+            if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.type !== 'string'
+                || (msg.connectionId !== undefined && typeof msg.connectionId !== 'string')
+                || (msg.type === 'saveKey' && typeof msg.value !== 'string')) return;
             const message = msg as PanelMessage;
             if (message.type === 'panelReady') {
                 const current = panelDocument;
                 if (panel === opened && current && message.documentId === current.id) {
                     // VS Code may recreate a hidden webview from its original HTML.
-                    void sendPanelRefresh(opened.webview, current.id, current.initial, current.live, true).catch(showError);
+                    void replayPanelDocument(opened.webview).catch(showError);
                     const presetResult = presetSelectionResults.get(current.connectionId);
                     if (presetResult && presetResult.presetMutationId === message.presetMutationId) {
                         void opened.webview.postMessage(presetResult);
@@ -629,7 +697,7 @@ function openPanel(secrets: vscode.SecretStorage): void {
             });
         });
     }
-    updatePanel(secrets, selectedConnectionId ? creditState(selectedConnectionId).info : legacyCredits.info).catch(showError);
+    updatePanel().catch(showError);
 }
 
 function showNoKey(): void {
@@ -640,101 +708,224 @@ function showNoKey(): void {
 }
 
 export function doRefresh(secrets: vscode.SecretStorage, connectionId?: string): Promise<KeyInfo | undefined> {
+    return startRefresh(secrets, connectionId);
+}
+
+function startRefresh(secrets: vscode.SecretStorage, connectionId?: string, verifiedKey?: string) {
     const state = connectionId ? creditState(connectionId) : legacyCredits;
-    state.currentRun?.controller.abort();
+    state.controller?.abort();
     const controller = new AbortController();
-    const done = doRefreshRun(secrets, controller.signal, state, connectionId);
-    state.currentRun = { controller, done };
+    state.controller = controller;
+    const done = doRefreshRun(secrets, controller.signal, state, connectionId, verifiedKey);
+    state.currentRun = done;
     const cleanup = (): void => {
-        if (state.currentRun?.done === done) state.currentRun = undefined;
+        // Keep the controller until superseded so a late /credits response can still be cancelled.
+        if (state.currentRun === done) state.currentRun = undefined;
     };
     void done.then(cleanup, cleanup);
     return done;
 }
 
 async function doRefreshRun(
-    secrets: vscode.SecretStorage, signal: AbortSignal, state: CreditState, connectionId?: string
+    secrets: vscode.SecretStorage, signal: AbortSignal, state: CreditState, connectionId?: string, verifiedKey?: string
 ): Promise<KeyInfo | undefined> {
     const connection = connectionId ? registry?.getOpenRouter(connectionId) : undefined;
     if (connectionId !== undefined && !connection) return undefined;
-    const config = readConfig();
-    const limit = connection?.settings.creditLimit ?? config.limit;
-    const resetPeriod = connection?.settings.creditResetPeriod ?? config.resetPeriod;
-    const includeByok = connection?.settings.creditIncludeByok ?? config.includeByok;
     const stale = (): boolean => signal.aborted || (connectionId !== undefined
         && registry?.getOpenRouter(connectionId)?.revision !== connection?.revision);
-    const status = (text: string, tooltip: string, background?: vscode.ThemeColor): void => {
-        if (stale()) return;
+    const status = (text: string, tooltip: string): void => {
         if (connection) updateBudgetStatus();
-        else setStatus(text, tooltip, background);
+        else setStatus(text, tooltip);
     };
-    const render = async (key?: string | null): Promise<void> => {
-        if (stale() || (connectionId !== undefined && selectedConnectionId !== connectionId)) return;
-        await updatePanel(secrets, state.info, signal, key);
+    let apiKey = verifiedKey;
+    const render = (): void => {
+        publishCredit(connectionId, state);
+        if (connectionId === selectedConnectionId) void updatePanel({ signal, verifiedKey: apiKey }).catch(showError);
     };
-    if (connection && !connection.enabled) {
+    const publish = (info: KeyInfo): void => {
+        if (connection) {
+            updateBudgetStatus();
+        } else {
+            const view = buildStatus(info, state.accountCredits);
+            setStatus(view.text, view.tooltip, view.background === 'error'
+                ? new vscode.ThemeColor('statusBarItem.errorBackground') : undefined);
+        }
+        publishCredit(connectionId, state);
+    };
+    const clear = (error?: string): void => {
         state.info = undefined;
         state.accountCredits = undefined;
         state.fetchedAt = undefined;
-        state.error = undefined;
-        status(t('Disabled'), t('Connection disabled.'));
-        await render();
-        return undefined;
+        state.error = error;
+    };
+    const lastMask = state.identity?.maskedKey;
+    if (!apiKey) {
+        state.identity = { credentialStatus: 'pending', maskedKey: lastMask };
+        if (!state.info) publishCredit(connectionId, state);
     }
     status('…', t('Refreshing OpenRouter key info…'));
-    let apiKey: string | undefined;
     try {
-        apiKey = connectionId ? await registry?.readKey(connectionId) : await readKey(secrets);
+        apiKey ??= connectionId ? await connectionKey(connectionId) : await readKey(secrets);
         if (stale()) return undefined;
-        if (!apiKey) {
-            state.info = undefined;
-            state.fetchedAt = undefined;
-            state.accountCredits = undefined;
-            state.error = undefined;
-            if (connectionId) status(t('$(key) No key'), t('Open Settings in the panel to set this connection’s API key.'));
-            else showNoKey();
-            await render(null);
+        state.identity = confirmedIdentity(apiKey);
+        if (connection && !connection.enabled) {
+            clear();
+            status(t('Disabled'), t('Connection disabled.'));
+            render();
             return undefined;
         }
-        const info = await fetchApi<KeyInfo>(apiKey, 'key', signal);
-        if (stale()) return undefined;
-        let accountCredits: AccountCredits | undefined;
-        if ((info.limit === null || info.limit === undefined) && limit <= 0) {
-            try {
-                accountCredits = await fetchApi<AccountCredits>(apiKey, 'credits', signal);
-            } catch {
-            }
+        if (!apiKey) {
+            clear();
+            if (connectionId) status(t('$(key) No key'), t('Open Settings in the panel to set this connection’s API key.'));
+            else showNoKey();
+            render();
+            return undefined;
         }
+        publishCredit(connectionId, state);
+        const info = await fetchApi<KeyInfo>(apiKey, 'key', signal);
         if (stale()) return undefined;
         state.info = info;
         state.fetchedAt = new Date();
-        state.accountCredits = accountCredits;
+        state.accountCredits = undefined;
         state.error = undefined;
-        const view = buildStatus(info, limit, resetPeriod, includeByok, accountCredits);
-
-        status(
-            view.text,
-            view.tooltip,
-            view.background === 'error'
-                ? new vscode.ThemeColor('statusBarItem.errorBackground')
-                : undefined
-        );
-
-        await render(apiKey);
+        publish(info);
+        if (connectionId === selectedConnectionId) void updatePanel({ signal, verifiedKey: apiKey }).catch(showError);
+        void fetchApi<AccountCredits>(apiKey, 'credits', signal).then(credits => {
+            if (stale() || state.info !== info) return;
+            state.accountCredits = credits;
+            publish(info);
+        }, () => undefined).catch(showError);
         return info;
     } catch (err) {
         if (stale()) return undefined;
-        const message = errorMessage(err);
-        state.error = t('Refresh failed: {0}', message);
+        if (state.identity?.credentialStatus === 'pending') {
+            state.identity = { credentialStatus: 'failed', maskedKey: lastMask };
+        }
+        const message = state.identity?.credentialStatus === 'failed' ? credentialReadMessage() : errorMessage(err);
+        clear(t('Refresh failed: {0}', message));
         status(t('$(error) Error'), t('OpenRouter error: {0}', message));
-        await render(apiKey);
+        render();
         return undefined;
     }
 }
 
 export function refresh(secrets: vscode.SecretStorage, connectionId?: string): Promise<KeyInfo | undefined> {
     const state = connectionId ? creditState(connectionId) : legacyCredits;
-    return state.currentRun?.done ?? doRefresh(secrets, connectionId);
+    return state.currentRun ?? doRefresh(secrets, connectionId);
+}
+
+function observeCreditConnections(store: ConnectionRegistry, secrets: vscode.SecretStorage): vscode.Disposable {
+    const revisions = new Map(store.listOpenRouter().map(connection => [connection.id, connection.revision]));
+    return store.onDidChange(() => {
+        const connections = store.listOpenRouter();
+        const previouslySelected = selectedConnectionId;
+        const changed = connections.filter(connection => connection.revision !== revisions.get(connection.id));
+        for (const [id, state] of connectionCredits) {
+            const revision = connections.find(connection => connection.id === id)?.revision;
+            if (revision !== revisions.get(id)) {
+                state.controller?.abort();
+                connectionCredits.delete(id);
+            }
+        }
+        revisions.clear();
+        for (const connection of connections) revisions.set(connection.id, connection.revision);
+        if (!connections.some(connection => connection.id === selectedConnectionId)) {
+            selectedConnectionId = connections[0]?.id;
+            void extensionState?.update('selectedConnectionId', selectedConnectionId);
+        }
+        provider = selectedConnectionId ? router?.getProvider(selectedConnectionId) : undefined;
+        ++panelRenderSeq;
+        if (selectedConnectionId && selectedConnectionId !== previouslySelected) void updatePanel().catch(showError);
+        updateBudgetStatus();
+        for (const connection of changed) {
+            if (connection.id !== selectedConnectionId && connection.enabled
+                && connection.settings.showBudgetInStatusBar !== false) {
+                void doRefresh(secrets, connection.id).catch(() => undefined);
+            }
+        }
+        if (selectedConnectionId) {
+            void doRefresh(secrets, selectedConnectionId).catch(() => undefined);
+        } else {
+            void updatePanel().catch(() => undefined);
+        }
+    });
+}
+
+export function configureCreditRefreshForTesting(
+    store: ConnectionRegistry,
+    secrets: vscode.SecretStorage,
+    options: {
+        selectedConnectionId: string;
+        extensionState?: vscode.Memento;
+        notifyError?: (message: string) => void;
+        panel: Pick<vscode.WebviewPanel, 'webview'>;
+        router: Pick<ConnectionChatProvider, 'getProvider' | 'getSessionCosts'>;
+    }
+): {
+    select: (id: string) => Promise<void>;
+    selectedId: () => string | undefined;
+    selectedProvider: () => OpenRouterChatProvider | undefined;
+    render: () => Promise<void>;
+    snapshot: (id: string) => Readonly<Omit<CreditState, 'currentRun' | 'controller'>>;
+    panelLive: () => Record<string, unknown> | undefined;
+    replay: () => Promise<void>;
+    dispose: () => void;
+} {
+    const previous = { registry, router, provider, panel, panelDocument, selectedConnectionId, extensionState,
+        statusBarItem, statusText, notifyError };
+    const testStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    statusBarItem = testStatusBar;
+    statusText = "";
+    const previousCredits = new Map(connectionCredits);
+    registry = store;
+    router = options.router as ConnectionChatProvider;
+    selectedConnectionId = options.selectedConnectionId;
+    provider = router.getProvider(selectedConnectionId);
+    panel = options.panel as vscode.WebviewPanel;
+    panelDocument = undefined;
+    extensionState = options.extensionState;
+    if (options.notifyError) notifyError = options.notifyError;
+    connectionCredits.clear();
+    const observer = observeCreditConnections(store, secrets);
+    return {
+        select: id => selectConnection(id, secrets),
+        selectedId: () => selectedConnectionId,
+        selectedProvider: () => provider,
+        render: () => updatePanel(),
+        snapshot: id => {
+            const { currentRun: _run, controller: _controller, ...snapshot } = creditState(id);
+            return snapshot;
+        },
+        panelLive: () => panelDocument?.live as unknown as Record<string, unknown> | undefined,
+        replay: () => replayPanelDocument(options.panel.webview),
+        dispose: () => {
+            observer.dispose();
+            for (const state of connectionCredits.values()) state.controller?.abort();
+            connectionCredits.clear();
+            for (const [id, state] of previousCredits) connectionCredits.set(id, state);
+            testStatusBar.dispose();
+            ({ registry, router, provider, panel, panelDocument, selectedConnectionId, extensionState,
+                statusBarItem, statusText, notifyError } = previous);
+            ++panelRenderSeq;
+            updateBudgetStatus();
+        },
+    };
+}
+
+export async function buildKeyStorageDiagnostics(
+    store: ConnectionRegistry, selectedId: string | undefined,
+    context: Pick<vscode.ExtensionContext, 'extensionMode' | 'extension'>,
+    environment: Pick<typeof vscode.env, 'remoteName' | 'uiKind'>
+): Promise<Record<string, unknown>> {
+    const storage = await store.inspectCredentialStorage(selectedId);
+    return {
+        extensionVersion: context.extension.packageJSON.version,
+        extensionMode: context.extensionMode === vscode.ExtensionMode.Development ? 'development'
+            : context.extensionMode === vscode.ExtensionMode.Test ? 'test' : 'normal',
+        remote: environment.remoteName !== undefined,
+        uiKind: environment.uiKind === vscode.UIKind.Web ? 'web' : 'desktop',
+        ...storage,
+    };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -776,42 +967,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     context.subscriptions.push(router.onTurnCost(cost => {
         if (cost.connectionId && cost.connectionId === selectedConnectionId) {
-            void updatePanel(secrets, creditState(cost.connectionId).info).catch(() => undefined);
+            void updatePanel().catch(() => undefined);
         }
     }));
 
-    const revisions = new Map(registry.listOpenRouter().map(connection => [connection.id, connection.revision]));
-    context.subscriptions.push(registry.onDidChange(() => {
-        const connections = registry!.listOpenRouter();
-        const changed = connections.filter(connection => connection.revision !== revisions.get(connection.id));
-        for (const [id, state] of connectionCredits) {
-            const revision = connections.find(connection => connection.id === id)?.revision;
-            if (revision !== revisions.get(id)) {
-                state.currentRun?.controller.abort();
-                connectionCredits.delete(id);
-            }
-        }
-        revisions.clear();
-        for (const connection of connections) revisions.set(connection.id, connection.revision);
-        if (!connections.some(connection => connection.id === selectedConnectionId)) {
-            selectedConnectionId = connections[0]?.id;
-            void extensionState?.update('selectedConnectionId', selectedConnectionId);
-        }
-        provider = selectedConnectionId ? router?.getProvider(selectedConnectionId) : undefined;
-        ++panelRenderSeq;
-        updateBudgetStatus();
-        for (const connection of changed) {
-            if (connection.id !== selectedConnectionId && connection.enabled
-                && connection.settings.showBudgetInStatusBar !== false) {
-                void doRefresh(secrets, connection.id).catch(() => undefined);
-            }
-        }
-        if (selectedConnectionId) {
-            void doRefresh(secrets, selectedConnectionId).catch(() => undefined);
-        } else {
-            void updatePanel(secrets, undefined).catch(() => undefined);
-        }
-    }));
+    context.subscriptions.push(observeCreditConnections(store, secrets));
 
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     statusBarItem.name = 'OpenRouter';
@@ -839,9 +999,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     };
     const SHOW = 'openrouterCopilot.show';
     statusBarItem.command = SHOW;
+    let diagnosticsOutput: vscode.OutputChannel | undefined;
     context.subscriptions.push(
         vscode.commands.registerCommand(SHOW, openAndRefresh),
         vscode.commands.registerCommand('openrouterCopilot.manage', openAndRefresh),
+        vscode.commands.registerCommand('openrouterCopilot.diagnoseKeyStorage', async () => {
+            try {
+                const report = await buildKeyStorageDiagnostics(store, selectedConnectionId, context, vscode.env);
+                if (!diagnosticsOutput) {
+                    diagnosticsOutput = vscode.window.createOutputChannel(t('OpenRouter: Key storage diagnostics'));
+                    context.subscriptions.push(diagnosticsOutput);
+                }
+                diagnosticsOutput.clear();
+                diagnosticsOutput.appendLine(JSON.stringify(report, null, 2));
+                diagnosticsOutput.show(true);
+            } catch {
+                void vscode.window.showErrorMessage(t('Unable to inspect key storage.'));
+            }
+        }),
         vscode.commands.registerCommand('openrouterCopilot.pasteTemplate', async () => {
             if (provider) {
                 const result = await pasteTemplateFromClipboard(
@@ -904,15 +1079,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             ) {
                 if (selectedConnectionId) void doRefresh(secrets, selectedConnectionId).catch(() => undefined);
             }
-            if (
-                e.affectsConfiguration('openrouterCopilot.sanitizeBase64Content') ||
-                e.affectsConfiguration('openrouterCopilot.creditRefreshIntervalMinutes')
-            ) {
-                void updatePanel(secrets, selectedConnectionId ? creditState(selectedConnectionId).info : undefined)
-                    .catch(() => undefined);
-            }
-            void updatePanel(secrets, selectedConnectionId ? creditState(selectedConnectionId).info : undefined)
-                .catch(() => undefined);
+            void updatePanel().catch(() => undefined);
         })
     );
 
@@ -929,9 +1096,9 @@ export function deactivate(): void {
     setRequestDumpDirectory(undefined);
     if (refreshTimer) clearInterval(refreshTimer);
     refreshTimer = undefined;
-    legacyCredits.currentRun?.controller.abort();
+    legacyCredits.controller?.abort();
     legacyCredits.currentRun = undefined;
-    for (const state of connectionCredits.values()) state.currentRun?.controller.abort();
+    for (const state of connectionCredits.values()) state.controller?.abort();
     connectionCredits.clear();
     statusBarItem = undefined;
     panel?.dispose();

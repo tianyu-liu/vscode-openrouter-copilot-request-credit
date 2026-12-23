@@ -85,9 +85,11 @@ import {
     buildDetail,
     buildStatus,
     describeReset,
-    Detail,
+    getBudgetState,
+    KeyBudget,
     effectiveIncludeByok,
     formatCompact,
+    formatLocalDateTime,
     formatReset,
     formatUsd,
     formatUsdOrNa,
@@ -106,240 +108,209 @@ import {
     usedMonthly,
 } from "../../logic";
 
-suite("logic.buildStatus", () => {
-    test("status bar amounts show the key balance or usage for its budget period", () => {
-        const info: KeyInfo = {
-            limit: 10, limit_remaining: 7.65, limit_reset: "monthly",
-            usage: 4, usage_daily: 1, usage_weekly: 2, usage_monthly: 2.35, is_free_tier: false,
-        };
-        assert.strictEqual(buildStatus(info, 0, "daily", true, undefined, "remaining").text, "$7.65");
-        assert.strictEqual(buildStatus(info, 0, "daily", true, undefined, "usage").text, "$2.35");
+suite("OpenRouter budget displays", () => {
+    const key = (extra: Partial<KeyInfo> = {}): KeyInfo => ({
+        limit: null, limit_remaining: null, limit_reset: null, usage: 10, usage_daily: 1,
+        usage_weekly: 3, usage_monthly: 7, byok_usage_weekly: 2, is_free_tier: false, ...extra,
+    });
+    const budget = (extra: Partial<KeyBudget> = {}): KeyBudget => ({
+        scope: "member", guardrail_id: "private-id", budget_id: null, limit_usd: 20,
+        spend_usd: 18, remaining_usd: 2, reset_interval: "weekly",
+        resets_at: "2026-11-30T00:00:00Z", include_byok: true, ...extra,
+    });
+    const withBudget = (effective: KeyBudget, extra: Partial<KeyInfo> = {}): KeyInfo =>
+        key({ budgets: [effective], effective_budget: effective, ...extra });
+
+    test("inherited budget applies with null own limit and beats a larger own cap", () => {
+        const inherited = budget();
+        const own = budget({ scope: "key_limit", limit_usd: 100, spend_usd: 10, remaining_usd: 90 });
+        for (const limit of [null, 100]) {
+            const info = withBudget(inherited, { limit, budgets: [own, inherited] });
+            const detail = buildDetail(info, 999, "daily", false);
+            const status = buildStatus(info, 999, "daily", false, undefined, "remaining");
+            assert.strictEqual(status.text, "$2.00");
+            assert.strictEqual(detail.remaining, status.text);
+            assert.strictEqual(detail.mode, "native");
+            assert.strictEqual(detail.highlight, null);
+            assert.strictEqual(detail.budgets.length, 2);
+            assert.ok(detail.budgets[0].effective && detail.budgets[0].shared);
+            assert.match(status.tooltip, /Member guardrail \(shared\) \(effective\)/);
+            assert.match(status.tooltip, /Key limit/);
+            assert.ok(!status.tooltip.includes("private-id"));
+        }
     });
 
-    test("an unlimited key shows its own spend in Usage mode", () => {
-        const info: KeyInfo = {
-            limit: null, limit_remaining: null, limit_reset: null,
-            usage: 2.35, usage_daily: 1, usage_weekly: 2, usage_monthly: 2.35, is_free_tier: false,
-        };
-        const account = { total_credits: 50, total_usage: 20 };
-        assert.strictEqual(buildStatus(info, 0, "daily", true, account, "remaining").text, "$30.00");
-        assert.strictEqual(buildStatus(info, 0, "daily", true, account, "usage").text, "$2.35");
+    test("server selection is authoritative even with multiple exhausted constraints", () => {
+        const selected = budget({ remaining_usd: -1, spend_usd: 21 });
+        const other = budget({ scope: "workspace", remaining_usd: -5, spend_usd: 25 });
+        const info = withBudget(selected, { budgets: [other, selected] });
+        assert.strictEqual(buildStatus(info, 0, "daily", false, undefined, "remaining").text, "$-1.00");
+        assert.strictEqual(buildDetail(info, 0).background, "error");
+        assert.strictEqual(buildDetail(info, 0).budgets[0].remaining, "$-5.00");
     });
 
-    test("missing key usage leaves a local budget unknown", () => {
-        const info: KeyInfo = {
-            limit: null, limit_remaining: null, limit_reset: null,
-            usage: 40, usage_daily: NaN, usage_weekly: 18, usage_monthly: 20, is_free_tier: false,
-        };
-        assert.strictEqual(buildStatus(info, 15, "daily", true, undefined, "usage").text, "n/a");
-        assert.strictEqual(buildStatus(info, 15, "daily", true, undefined, "remaining").text, "n/a");
-        assert.strictEqual(buildDetail(info, 15, "daily", true).remaining, "n/a");
-        assert.strictEqual(buildStatus({ ...info, usage_daily: 0 }, 15, "daily", true, undefined, "remaining").text,
-            "$15.00");
+    test("missing, partial, malformed, and inconsistent metadata remain unknown", () => {
+        const b = budget();
+        const cases: Partial<KeyInfo>[] = [
+            {}, { budgets: [] }, { effective_budget: null }, { budgets: [], effective_budget: null, limit: 10 },
+            { budgets: [b], effective_budget: null }, { budgets: "bad", effective_budget: null },
+            { budgets: [], effective_budget: undefined },
+            { budgets: [{ ...b, remaining_usd: "2" }], effective_budget: { ...b, remaining_usd: "2" } },
+            { budgets: [], effective_budget: { ...b, resets_at: "2026-11-30T00:00:00+00:00" } },
+            { budgets: [], effective_budget: { ...b, resets_at: "2026-02-30T00:00:00Z" } },
+        ];
+        for (const c of cases) {
+            const info = key(c);
+            assert.strictEqual(getBudgetState(info).kind, "unknown", JSON.stringify(c));
+            assert.strictEqual(buildDetail(info, 100, "weekly", true, { total_credits: 99, total_usage: 1 }).remaining, "n/a");
+        }
+        assert.match(buildStatus(key({ budgets: [b], effective_budget: null }), 0).tooltip, /Member/);
     });
 
-    test("key has a configured limit -> shows remaining from limit_remaining", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: 3.42,
-            usage: 6.58,
-            usage_daily: 1.5,
-            usage_weekly: 4,
-            usage_monthly: 6.58,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "$3.42/10");
-        assert.match(view.tooltip, /Daily limit: \$10\.00/);
-        assert.match(view.tooltip, /Daily remaining: \$3\.42/);
-        assert.match(view.tooltip, /Daily usage: \$1\.50/);
-        // limit_reset is a reset TYPE string (daily/weekly/monthly/never), not a date.
-        assert.match(view.tooltip, /Resets: \d{4}\/\d{2}\/\d{2} \d{2}:\d{2} \S+ \(Daily\)/);
-        assert.strictEqual(view.background, "default");
+    test("identical and conflicting duplicates mark just one limiting row", () => {
+        const effective = budget();
+        for (const other of [{ ...effective }, budget({ spend_usd: 17, remaining_usd: 3 })]) {
+            const info = withBudget(effective, { budgets: [other, { ...effective }] });
+            const detail = buildDetail(info, 0);
+            assert.strictEqual(detail.budgetsComplete, false);
+            assert.deepStrictEqual(detail.budgets.filter(row => row.effective).map(row => row.remaining), ["$2.00"]);
+            assert.strictEqual(buildStatus(info, 0).tooltip.split(" (effective)").length, 2);
+        }
     });
 
-    test("limit without a reset time -> shows 'No reset'", () => {
-        const info: KeyInfo = {
-            limit: 50,
-            limit_reset: null,
-            limit_remaining: 20,
-            usage: 30,
-            usage_daily: 2,
-            usage_weekly: 10,
-            usage_monthly: 30,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.match(view.tooltip, /Resets: No reset/);
+    test("contradictory own-key metadata cannot expose the account as remaining credit", () => {
+        const credits = { total_credits: 100, total_usage: 30 };
+        for (const extra of [{ limit_remaining: 0 }, { limit_remaining: 8 }, { limit_reset: "daily" }]) {
+            const info = key({ budgets: [], effective_budget: null, ...extra });
+            assert.strictEqual(getBudgetState(info).kind, "unknown");
+            assert.strictEqual(buildDetail(info, 0, "daily", true, credits).remaining, "n/a");
+            assert.strictEqual(buildStatus(info, 0, "daily", true, credits, "remaining").text, "n/a");
+        }
     });
 
-    test("limit branch clamps remaining at 0", () => {
-        const info: KeyInfo = {
-            limit: 5,
-            limit_reset: null,
-            limit_remaining: -2,
-            usage: 7,
-            usage_daily: 7,
-            usage_weekly: 7,
-            usage_monthly: 7,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "$0.00/5");
+    test("sub-cent balances keep their sign and use the unrounded exhaustion state", () => {
+        for (const [remaining, amount, background] of [
+            [0.00499, "<$0.01", "default"], [0.005, "$0.01", "default"],
+            [-0.001, "-<$0.01", "error"], [-0, "$0.00", "error"],
+        ] as const) {
+            const info = withBudget(budget({ remaining_usd: remaining }));
+            const status = buildStatus(info, 0, "daily", true, undefined, "remaining");
+            const detail = buildDetail(info, 0);
+            assert.strictEqual(status.text, amount);
+            assert.strictEqual(detail.remaining, amount);
+            assert.strictEqual(detail.budgets[0].remaining, amount);
+            assert.strictEqual(status.background, background);
+            assert.strictEqual(detail.background, background);
+            assert.ok(!status.tooltip.includes("$-0.00"));
+        }
     });
 
-    test("limit branch with missing limit_remaining shows 'n/a' (not $0.00)", () => {
-        const info: KeyInfo = {
-            limit: 5,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 1,
-            usage_daily: 1,
-            usage_weekly: 1,
-            usage_monthly: 1,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "n/a/5");
-        assert.match(view.tooltip, /All-time remaining: n\/a/);
-        // Absence is not exhaustion: a null figure must not trigger error state.
-        assert.strictEqual(view.background, "default");
+    test("valid effective budget survives an incomplete list", () => {
+        const b = budget();
+        for (const budgets of [undefined, [b, { ...b, include_byok: "yes" }], []]) {
+            const info = key({ budgets, effective_budget: b });
+            const state = getBudgetState(info);
+            assert.strictEqual(state.kind, "native");
+            assert.strictEqual(state.complete, false);
+            const detail = buildDetail(info, 0);
+            assert.strictEqual(detail.remaining, "$2.00");
+            assert.strictEqual(detail.budgetsComplete, false);
+            assert.strictEqual(detail.budgets.filter(row => row.effective).length, 1);
+            assert.match(buildStatus(info, 0).tooltip, /incomplete/);
+        }
     });
 
-    test("limit branch marks an exhausted key with the error background", () => {
-        const info: KeyInfo = {
-            limit: 5,
-            limit_reset: null,
-            limit_remaining: 0,
-            usage: 5,
-            usage_daily: 5,
-            usage_weekly: 5,
-            usage_monthly: 5,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "$0.00/5");
-        assert.strictEqual(view.background, "error");
+    test("only explicitly empty metadata permits account balance, including failed lookup", () => {
+        const info = key({ budgets: [], effective_budget: null });
+        const credits = { total_credits: 100, total_usage: 30 };
+        assert.strictEqual(getBudgetState(info).kind, "uncapped");
+        assert.strictEqual(buildDetail(info, 99, "monthly", true, credits).remaining, "$70.00");
+        assert.strictEqual(buildStatus(info, 99, "daily", false, credits, "remaining").text, "$70.00");
+        assert.strictEqual(buildDetail(info, 99).remaining, "n/a");
+        assert.strictEqual(buildDetail(info, 99, "daily", true,
+            { total_credits: null as unknown as number, total_usage: 1 }).remaining, "n/a");
+        assert.match(buildStatus(info, 99, "daily", true, credits).tooltip, /not a per-key allowance/);
     });
 
-    test("No limit -> falls back to guardrail (limit - usage)", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3.42,
-            usage_daily: 3.42,
-            usage_weekly: 12,
-            usage_monthly: 40,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "$6.58/10");
-        assert.match(view.tooltip, /Daily limit: \$10\.00/);
-        assert.match(view.tooltip, /Daily usage: \$3\.42/);
-        assert.match(view.tooltip, /Daily remaining: \$6\.58/);
-        assert.match(view.tooltip, /Resets: /);
-        assert.strictEqual(view.background, "default");
+    test("legacy own cap works only when both metadata fields are absent", () => {
+        const info = key({ limit: "10" as unknown as number, limit_remaining: "4.5" as unknown as number });
+        assert.strictEqual(getBudgetState(info).kind, "legacy");
+        assert.strictEqual(buildDetail(info, 100).remaining, "$4.50");
+        assert.match(buildStatus(info, 100).tooltip, /Other budgets unknown/);
+        assert.strictEqual(getBudgetState({ ...info, budgets: undefined }).kind, "unknown");
     });
 
-    test("No limit + BYOK -> guardrail counts BYOK spend too (includeByok=true)", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3.42,
-            usage_daily: 3.42,
-            usage_weekly: 12,
-            usage_monthly: 40,
-            is_free_tier: false,
-            byok_usage_daily: 1.0,
-        };
-        // used = 3.42 + 1.0 = 4.42; remaining = 10 - 4.42 = 5.58
-        const view = buildStatus(info, 10, "daily", true);
-        assert.strictEqual(view.text, "$5.58/10");
+    test("uncapped Usage mode displays the key’s own spend", () => {
+        const info = key({ budgets: [], effective_budget: null });
+        const credits = { total_credits: 100, total_usage: 30 };
+        assert.strictEqual(buildStatus(info, 0, "daily", true, credits, "usage").text, "$10.00");
+        assert.strictEqual(buildStatus(info, 0, "daily", true, undefined, "usage").text, "$10.00");
     });
 
-    test("No limit + BYOK excluded (includeByok=false) -> only non-BYOK spend counts", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3.42,
-            usage_daily: 3.42,
-            usage_weekly: 12,
-            usage_monthly: 40,
-            is_free_tier: false,
-            byok_usage_daily: 1.0,
-        };
-        // used = 3.42 (BYOK ignored); remaining = 10 - 3.42 = 6.58
-        const view = buildStatus(info, 10, "daily", false);
-        assert.strictEqual(view.text, "$6.58/10");
+    test("legacy keys distinguish missing remaining from exhaustion", () => {
+        for (const [limit_remaining, amount, background] of [
+            [null, "n/a", "default"], [0, "$0.00", "error"], [-1, "$-1.00", "error"],
+        ] as const) {
+            const info = key({ limit: 10, limit_remaining });
+            const detail = buildDetail(info, 0);
+            const status = buildStatus(info, 0);
+            assert.strictEqual(detail.remaining, amount);
+            assert.strictEqual(status.text, amount + "/10");
+            assert.strictEqual(detail.background, background);
+            assert.strictEqual(status.background, background);
+        }
     });
 
-    test("guardrail respects a weekly reset period", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3.42,
-            usage_daily: 3.42,
-            usage_weekly: 3.42,
-            usage_monthly: 40,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10, "weekly");
-        assert.strictEqual(view.text, "$6.58/10");
-        assert.match(view.tooltip, /Weekly limit: \$10\.00/);
-        assert.match(view.tooltip, /Weekly usage: \$3\.42/);
-        assert.match(view.tooltip, /Resets: Rolling 7-day window/);
+    test("usage rows split OpenRouter and BYOK and add each period exactly", () => {
+        const info = key({ usage: 30, usage_weekly: 2, usage_monthly: 3, byok_usage: 9,
+            byok_usage_daily: 0.5, byok_usage_weekly: 1.5, byok_usage_monthly: 2.5 });
+        const rows = buildDetail(info, 0).rows;
+        assert.deepStrictEqual(rows.map(r => [r.label, r.orValue, r.byokValue, r.sumValue]), [
+            ["Daily", "$1.00", "$0.50", "$1.50"], ["Weekly", "$2.00", "$1.50", "$3.50"],
+            ["Monthly", "$3.00", "$2.50", "$5.50"], ["All-time", "$30.00", "$9.00", "$39.00"],
+        ]);
     });
 
-    test("guardrail branch: zero/over limit shows $(error) and error background", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 12,
-            usage_daily: 12,
-            usage_weekly: 30,
-            usage_monthly: 90,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "$(error) $0.00/10");
-        assert.strictEqual(view.background, "error");
+    test("missing optional BYOK preserves known OpenRouter spend", () => {
+        const rows = buildDetail(key({ byok_usage_weekly: undefined, byok_usage: null }), 0).rows;
+        assert.ok(rows.every(r => r.byokValue === "n/a" && r.sumValue === r.orValue));
+        assert.deepStrictEqual(rows.map(r => r.sumValue), ["$1.00", "$3.00", "$7.00", "$10.00"]);
     });
 
-    test("guardrail branch: exactly at limit boundary", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 10,
-            usage_daily: 10,
-            usage_weekly: 10,
-            usage_monthly: 10,
-            is_free_tier: false,
-        };
-        const view = buildStatus(info, 10);
-        assert.strictEqual(view.text, "$(error) $0.00/10");
-        assert.strictEqual(view.background, "error");
+    test("known BYOK cannot supply a complete total without OpenRouter usage", () => {
+        for (const amount of [null, undefined, NaN, Infinity]) {
+            const info = key({ usage_weekly: amount as number });
+            assert.deepStrictEqual(buildDetail(info, 0).rows[1],
+                { label: "Weekly", orValue: "n/a", byokValue: "$2.00", sumValue: "n/a" });
+        }
     });
 
-    test("free tier flag is appended in the limit branch", () => {
-        const info: KeyInfo = {
-            limit: 100,
-            limit_reset: null,
-            limit_remaining: 99,
-            usage: 1,
-            usage_daily: 1,
-            usage_weekly: 1,
-            usage_monthly: 1,
-            is_free_tier: true,
-        };
-        const view = buildStatus(info, 10);
-        assert.match(view.tooltip, /Free tier: yes/);
+    test("lifetime and missing reset use server data without invented boundaries", () => {
+        const lifetime = withBudget(budget({ reset_interval: null, resets_at: null }));
+        assert.strictEqual(buildDetail(lifetime, 0).resetDate, "No reset");
+        const missing = withBudget(budget({ resets_at: null }));
+        assert.strictEqual(buildDetail(missing, 0).resetDate, "Reset time unavailable");
+        const dated = withBudget(budget());
+        assert.strictEqual(buildDetail(dated, 0).resetDate, formatLocalDateTime("2026-11-30T00:00:00Z"));
+        assert.ok(buildStatus(dated, 0).tooltip.includes(formatReset("2026-11-30T00:00:00Z")));
+    });
+
+    test("key usage uses the key BYOK flag and effective period, not aggregate spend or local settings", () => {
+        const info = withBudget(budget(), { include_byok_in_limit: false });
+        assert.strictEqual(buildStatus(info, 0, "monthly", true, undefined, "usage").text, "$3.00");
+        assert.match(buildStatus(info, 0).tooltip, /\$18\.00 counted spend/);
+        const included = { ...info, include_byok_in_limit: true };
+        assert.strictEqual(buildStatus(included, 100, "daily", false, undefined, "usage").text, "$5.00");
+        assert.strictEqual(buildDetail(included, 0).remaining, buildDetail(included, 900, "monthly", false).remaining);
+    });
+
+    test("detail retains usage rows and does not fabricate missing amounts or free-tier status", () => {
+        const info = key({ usage_daily: null as unknown as number, byok_usage_daily: null,
+            is_free_tier: null as unknown as boolean });
+        const detail = buildDetail(info, 0);
+        assert.deepStrictEqual(detail.rows.map(row => row.label), ["Daily", "Weekly", "Monthly", "All-time"]);
+        assert.deepStrictEqual(detail.rows[0], { label: "Daily", orValue: "n/a", byokValue: "n/a", sumValue: "n/a" });
+        assert.strictEqual(detail.freeTier, "n/a");
     });
 });
 
@@ -486,496 +457,17 @@ suite("logic.resetBoundary", () => {
 });
 
 suite("logic.effectiveIncludeByok", () => {
-    const mk = (limit: number | null, include_byok_in_limit?: boolean): KeyInfo => ({
-        limit,
-        limit_reset: null,
-        limit_remaining: null,
-        usage: 1,
-        usage_daily: 1,
-        usage_weekly: 1,
-        usage_monthly: 1,
-        is_free_tier: false,
-        include_byok_in_limit,
-    });
-    test("manual mode uses the user config; auto mode uses the key flag", () => {
-        assert.strictEqual(effectiveIncludeByok(mk(null), true), true);
-        assert.strictEqual(effectiveIncludeByok(mk(null), false), false);
-        // Absent flag defaults to true (matches the OpenRouter API).
-        assert.strictEqual(effectiveIncludeByok(mk(10), true), true);
-        assert.strictEqual(effectiveIncludeByok(mk(10, false), true), false);
-        assert.strictEqual(effectiveIncludeByok(mk(10, true), false), true);
-    });
-});
-
-suite("logic.buildDetail", () => {
-    test("limit branch separates reset period from reset date", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: 5,
-            usage: 5,
-            usage_daily: 5,
-            usage_weekly: 5,
-            usage_monthly: 10,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10);
-        assert.strictEqual(detail.mode, "auto");
-        assert.strictEqual(detail.limitValue, "$10.00");
-        assert.strictEqual(detail.resetPeriod, "daily");
-        assert.strictEqual(detail.resetDate, formatReset(nextUtcMidnight()));
-        // The date has no "(daily)" suffix — the period is a separate field.
-        assert.ok(!/\(daily\)/.test(detail.resetDate));
-    });
-
-    test("limit branch weekly/monthly/never periods", () => {
-        const mk = (limit_reset: string | null): Detail => {
-            const info: KeyInfo = {
-                limit: 10,
-                limit_reset,
-                limit_remaining: 5,
-                usage: 5,
-                usage_daily: 5,
-                usage_weekly: 5,
-                usage_monthly: 10,
-                is_free_tier: false,
-            };
-            return buildDetail(info, 10);
-        };
-        assert.strictEqual(mk("weekly").resetPeriod, "weekly");
-        assert.strictEqual(mk("weekly").resetDate, "Rolling 7-day window");
-        assert.strictEqual(mk("monthly").resetPeriod, "monthly");
-        assert.strictEqual(mk("monthly").resetDate, formatReset(nextUtcMonthStart()));
-        assert.strictEqual(mk(null).resetPeriod, "never");
-        assert.strictEqual(mk(null).resetDate, "No reset");
-    });
-
-    test("guardrail branch uses 'Manual limit' label and next UTC midnight reset", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3.42,
-            usage_daily: 3.42,
-            usage_weekly: 12,
-            usage_monthly: 40,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10);
-        assert.strictEqual(detail.mode, "manual");
-        assert.strictEqual(detail.limitValue, "$10.00");
-        assert.strictEqual(detail.resetPeriod, "daily");
-        assert.strictEqual(detail.resetDate, formatReset(nextUtcMidnight()));
-    });
-
-    test("guardrail branch weekly reset period reports a rolling window", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 1,
-            usage_daily: 1,
-            usage_weekly: 1,
-            usage_monthly: 1,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10, "weekly");
-        assert.strictEqual(detail.resetPeriod, "weekly");
-        assert.strictEqual(detail.resetDate, "Rolling 7-day window");
-    });
-
-    test("auto branch computes the reset time locally from the limit_reset type", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "weekly",
-            limit_remaining: 5,
-            usage: 5,
-            usage_daily: 5,
-            usage_weekly: 5,
-            usage_monthly: 10,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10);
-        assert.strictEqual(detail.mode, "auto");
-        assert.strictEqual(detail.resetDate, "Rolling 7-day window");
-        assert.strictEqual(detail.modeText, "OpenRouter enforces this key’s spending limit.");
-    });
-
-    test("limitNum keeps the numeric limit for the auto-mode input", () => {
-        const info: KeyInfo = {
-            limit: 25,
-            limit_reset: "daily",
-            limit_remaining: 5,
-            usage: 20,
-            usage_daily: 5,
-            usage_weekly: 5,
-            usage_monthly: 10,
-            is_free_tier: false,
-        };
-        assert.strictEqual(buildDetail(info, 10).limitNum, 25);
-        assert.strictEqual(buildDetail({ ...info, limit: 0 }, 10).limitNum, 0);
-    });
-
-    test("manual and auto modes share an identical 4-row table", () => {
-        const labels = (d: Detail) => d.rows.map((r) => r.label);
-        const manualInfo: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        const autoInfo: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: 5,
-            usage: 3,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        const expected = [
-            "Daily",
-            "Weekly",
-            "Monthly",
-            "All-time",
-        ];
-        assert.deepStrictEqual(labels(buildDetail(manualInfo, 10)), expected);
-        assert.deepStrictEqual(labels(buildDetail(autoInfo, 10)), expected);
-    });
-
-    test("usage rows split OpenRouter-only vs BYOK into two columns plus a sum", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 30,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-            byok_usage: 9,
-            byok_usage_daily: 0.5,
-            byok_usage_weekly: 1.5,
-            byok_usage_monthly: 2.5,
-        };
-        const detail = buildDetail(info, 10, "daily", true);
-        const row = (label: string) => detail.rows.find((r) => r.label === label)!;
-        assert.strictEqual(row("Daily").orValue, "$1.00");
-        assert.strictEqual(row("Daily").byokValue, "$0.50");
-        assert.strictEqual(row("Daily").sumValue, "$1.50");
-        assert.strictEqual(row("Weekly").orValue, "$2.00");
-        assert.strictEqual(row("Weekly").byokValue, "$1.50");
-        assert.strictEqual(row("Weekly").sumValue, "$3.50");
-        assert.strictEqual(row("Monthly").orValue, "$3.00");
-        assert.strictEqual(row("Monthly").byokValue, "$2.50");
-        assert.strictEqual(row("Monthly").sumValue, "$5.50");
-        assert.strictEqual(row("All-time").orValue, "$30.00");
-        assert.strictEqual(row("All-time").byokValue, "$9.00");
-        assert.strictEqual(row("All-time").sumValue, "$39.00");
-    });
-
-    test("missing BYOK values render as 'n/a' but sum still equals OpenRouter-only", () => {
-        const info: KeyInfo = {
-            limit: 100,
-            limit_reset: "monthly",
-            limit_remaining: 40,
-            usage: 10,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-            // No BYOK fields provided -> all byokValue columns are "n/a".
-        };
-        const detail = buildDetail(info, 10, "daily", false);
-        assert.ok(detail.rows.every((r) => r.byokValue === "n/a"));
-        const total = detail.rows.find((r) => r.label === "All-time")!;
-        assert.strictEqual(total.orValue, "$10.00");
-        assert.strictEqual(total.sumValue, "$10.00");
-    });
-
-    test("missing remaining renders as 'n/a'", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: null,
-            usage: 3,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10);
-        assert.strictEqual(detail.remaining, "n/a");
-        assert.strictEqual(detail.freeTier, "no");
-    });
-
-    test("highlight follows the reset period and BYOK inclusion (manual mode)", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        // monthly reset + BYOK included -> the Monthly sum cell.
-        assert.deepStrictEqual(buildDetail(info, 10, "monthly", true).highlight, { row: 2, col: "sum" });
-        // daily reset + BYOK excluded -> the Daily OpenRouter-only cell.
-        assert.deepStrictEqual(buildDetail(info, 10, "daily", false).highlight, { row: 0, col: "or" });
-        // weekly reset + BYOK included -> the Weekly sum cell.
-        assert.deepStrictEqual(buildDetail(info, 10, "weekly", true).highlight, { row: 1, col: "sum" });
-    });
-
-    test("highlight uses the key's own reset period in auto mode", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "monthly",
-            limit_remaining: 5,
-            usage: 3,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        assert.deepStrictEqual(buildDetail(info, 10).highlight, { row: 2, col: "sum" });
-        const weekly: KeyInfo = { ...info, limit_reset: "weekly" };
-        assert.deepStrictEqual(buildDetail(weekly, 10).highlight, { row: 1, col: "sum" });
-        // A key whose limit never resets highlights the All-time row.
-        const noReset: KeyInfo = { ...info, limit_reset: null };
-        assert.deepStrictEqual(buildDetail(noReset, 10).highlight, { row: 3, col: "sum" });
-    });
-
-    test("auto mode with include_byok_in_limit=false excludes BYOK from used figure and highlight", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: 5,
-            usage: 5,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-            byok_usage_daily: 0.5,
-            include_byok_in_limit: false,
-        };
-        const detail = buildDetail(info, 10, "daily", true);
-        assert.deepStrictEqual(detail.highlight, { row: 0, col: "or" });
-        const status = buildStatus(info, 10, "daily", true);
-        assert.match(status.tooltip, /Daily usage: \$1\.00/);
-    });
-
-    test("manual monthly guardrail uses monthly usage in status and detail", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 30,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3.5,
-            is_free_tier: false,
-        };
-        const status = buildStatus(info, 10, "monthly");
-        assert.strictEqual(status.text, "$6.50/10");
-        const detail = buildDetail(info, 10, "monthly");
-        assert.strictEqual(detail.remaining, "$6.50");
-    });
-
-    test("negative usage never inflates remaining above the limit", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: -5,
-            usage_daily: -5,
-            usage_weekly: -5,
-            usage_monthly: -5,
-            is_free_tier: false,
-        };
-        const status = buildStatus(info, 10);
-        assert.strictEqual(status.text, "$10.00/10");
-        const detail = buildDetail(info, 10);
-        assert.strictEqual(detail.remaining, "$10.00");
-    });
-
-    test("malformed account credits render as n/a, not $0.00", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 1,
-            usage_daily: 1,
-            usage_weekly: 1,
-            usage_monthly: 1,
-            is_free_tier: false,
-        };
-        const credits = { total_credits: null as unknown as number, total_usage: 1 };
-        const status = buildStatus(info, 0, "daily", true, credits);
-        assert.strictEqual(status.text, "n/a");
-        assert.match(status.tooltip, /All-time remaining: n\/a/);
-        const detail = buildDetail(info, 0, "daily", true, credits);
-        assert.strictEqual(detail.remaining, "n/a");
-    });
-
-    test("auto branch marks an exhausted key with the error background", () => {
-        const info: KeyInfo = {
-            limit: 5,
-            limit_reset: null,
-            limit_remaining: 0,
-            usage: 5,
-            usage_daily: 5,
-            usage_weekly: 5,
-            usage_monthly: 5,
-            is_free_tier: false,
-        };
-        assert.strictEqual(buildDetail(info, 10).background, "error");
-    });
-
-    test("auto mode with a limit but no reset uses the key's remaining, not account credits", () => {
-        // A key has a per-key limit that never resets: once spent it stays spent.
-        // This is distinct from the no-limit account-credits view — the remaining
-        // comes from limit_remaining and is independent of the account balance.
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "never",
-            limit_remaining: 4.5,
-            usage: 5.5,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        const credits = { total_credits: 1000, total_usage: 0.526233832 };
-        const detail = buildDetail(info, 0, "daily", true, credits);
-        assert.strictEqual(detail.mode, "auto");
-        assert.strictEqual(detail.limitValue, "$10.00");
-        assert.strictEqual(detail.remaining, "$4.50");
-        assert.strictEqual(detail.resetPeriod, "never");
-        assert.strictEqual(detail.resetDate, "No reset");
-        assert.strictEqual(detail.highlight!.row, 3);
-        assert.strictEqual(detail.background, "default");
-        const status = buildStatus(info, 0, "daily", true, credits);
-        assert.ok(!status.text.includes("/1000"));
-    });
-
-    test("a non-positive limit disables the manual guardrail (no cap, no reset)", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 30,
-            usage_daily: 3.42,
-            usage_weekly: 12,
-            usage_monthly: 40,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 0);
-        assert.strictEqual(detail.mode, "unlimited");
-        assert.strictEqual(detail.limitValue, "No cap");
-        assert.strictEqual(detail.remaining, "n/a");
-        assert.strictEqual(detail.resetDate, "No reset");
-        assert.strictEqual(detail.highlight, null);
-        assert.strictEqual(detail.background, "default");
-        const status = buildStatus(info, 0);
-        assert.strictEqual(status.background, "default");
-    });
-
-    test("non-positive limit with account credits shows the balance", () => {
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 30,
-            usage_daily: 3.42,
-            usage_weekly: 12,
-            usage_monthly: 40,
-            is_free_tier: false,
-        };
-        const credits = { total_credits: 1000, total_usage: 0.526233832 };
-        const detail = buildDetail(info, 0, "daily", true, credits);
-        assert.strictEqual(detail.remaining, "$999.47");
-        assert.strictEqual(detail.limitValue, "$1000.00");
-        assert.strictEqual(detail.resetDate, "No reset");
-        assert.strictEqual(detail.highlight, null);
-        assert.strictEqual(detail.background, "default");
-        const status = buildStatus(info, 0, "daily", true, credits);
-        assert.strictEqual(status.text, "$999.47");
-        assert.strictEqual(status.background, "default");
-    });
-
-    test("manual guardrail with 'never' reset uses all-time usage, no reset", () => {
-        // A user-set limit (not exposed via the API) with no reset: the cap is
-        // all-time, so remaining = limit − total usage and there's no reset.
-        const info: KeyInfo = {
-            limit: null,
-            limit_reset: null,
-            limit_remaining: null,
-            usage: 3.42,
-            usage_daily: 1,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10, "never", true);
-        assert.strictEqual(detail.mode, "manual");
-        assert.strictEqual(detail.limitValue, "$10.00");
-        assert.strictEqual(detail.remaining, "$6.58"); // 10 − 3.42 (all-time usage)
-        assert.strictEqual(detail.resetPeriod, "never");
-        assert.strictEqual(detail.resetDate, "No reset");
-        assert.deepStrictEqual(detail.highlight, { row: 3, col: "sum" });
-        assert.strictEqual(detail.background, "default");
-        const status = buildStatus(info, 10, "never", true);
-        assert.strictEqual(status.background, "default");
-        assert.ok(status.tooltip.includes("All-time usage"));
-        assert.ok(status.tooltip.includes("Resets: No reset"));
-    });
-
-    test("a row with both OR and BYOK missing renders the sum as 'n/a', not $0.00", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: 5,
-            usage: null as unknown as number,
-            usage_daily: null as unknown as number,
-            usage_weekly: 2,
-            usage_monthly: 3,
-            is_free_tier: false,
-        };
-        const detail = buildDetail(info, 10);
-        const daily = detail.rows.find((r) => r.label === "Daily")!;
-        assert.strictEqual(daily.orValue, "n/a");
-        assert.strictEqual(daily.byokValue, "n/a");
-        assert.strictEqual(daily.sumValue, "n/a");
-        const allTime = detail.rows.find((r) => r.label === "All-time")!;
-        assert.strictEqual(allTime.sumValue, "n/a");
-    });
-
-    test("a missing free-tier flag renders 'n/a'", () => {
-        const info: KeyInfo = {
-            limit: 10,
-            limit_reset: "daily",
-            limit_remaining: 5,
-            usage: 5,
-            usage_daily: 5,
-            usage_weekly: 5,
-            usage_monthly: 10,
-            is_free_tier: null as unknown as boolean,
-        };
-        assert.strictEqual(buildDetail(info, 10).freeTier, "n/a");
+    test("uses only the key flag", () => {
+        const info = { include_byok_in_limit: false } as KeyInfo;
+        assert.strictEqual(effectiveIncludeByok(info, true), false);
+        assert.strictEqual(effectiveIncludeByok({ ...info, include_byok_in_limit: true }, false), true);
     });
 });
 
 suite("logic.describeReset", () => {
-    test("daily/monthly produce an exact next time; weekly rolls; never/null report no reset", () => {
+    test("daily/weekly/monthly produce an exact next time; never/null report no reset", () => {
         assert.match(describeReset("daily"), /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} \S+ \(Daily\)$/);
-        assert.strictEqual(describeReset("weekly"), "Rolling 7-day window (Weekly)");
+        assert.match(describeReset("weekly"), /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} \S+ \(Weekly\)$/);
         assert.match(describeReset("monthly"), /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} \S+ \(Monthly\)$/);
         assert.strictEqual(describeReset(null), "No reset");
         assert.strictEqual(describeReset("never"), "No reset");

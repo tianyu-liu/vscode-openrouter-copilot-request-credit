@@ -64,6 +64,111 @@ function populateLegacy(data: ReturnType<typeof fixture>): void {
 }
 
 suite('connection registry', () => {
+    test('diagnostics read committed profile data without firing changes or waiting for a writer', async () => {
+        const directory = await mkdtemp(join(tmpdir(), 'openrouter-diagnostic-snapshot-'));
+        const data = fixture();
+        const first = new ConnectionRegistry(data.state, data.secrets, directory);
+        const second = new ConnectionRegistry(data.state, data.secrets, directory);
+        let changes = 0;
+        const observer = first.onDidChange(() => { changes++; });
+        let releaseStore: (() => void) | undefined;
+        let pending: Promise<void> | undefined;
+        try {
+            await first.initialize();
+            clearInterval((first as unknown as { observer: ReturnType<typeof setInterval> }).observer);
+            await second.initialize();
+            await second.storeKey(LEGACY_CONNECTION_ID, 'synthetic-credential');
+            data.calls.length = 0;
+            const result = await first.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10);
+            assert.strictEqual(result.hasCredentialReference, true, 'reads the other window’s committed reference');
+            assert.strictEqual(result.referencedRead, 'present');
+            assert.strictEqual(changes, 0, 'snapshot read does not emit change events');
+            assert.ok(!data.calls.some(call => /^(?:state\.update|secret\.store|secret\.delete):/.test(call)),
+                'diagnostic does not write state or credentials');
+
+            const originalStore = data.secrets.store;
+            let enteredStore!: () => void;
+            const entered = new Promise<void>(resolve => { enteredStore = resolve; });
+            const gate = new Promise<void>(resolve => { releaseStore = resolve; });
+            data.secrets.store = async (key, value) => {
+                enteredStore();
+                await gate;
+                await originalStore(key, value);
+            };
+            pending = second.storeKey(LEGACY_CONNECTION_ID, 'synthetic-replacement');
+            await entered;
+            const whileLocked = await Promise.race([
+                first.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('diagnostic blocked on writer')), 250)),
+            ]);
+            assert.strictEqual(whileLocked.referencedRead, 'present');
+            assert.strictEqual(changes, 0, 'diagnostics do not refresh the local registry snapshot');
+        } finally {
+            releaseStore?.();
+            await pending;
+            observer.dispose();
+            await second.dispose();
+            await first.dispose();
+            await rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    test('credential diagnostics expose only statuses and counts without changing storage', async () => {
+        const data = fixture();
+        const registry = new ConnectionRegistry(data.state, data.secrets);
+        await registry.initialize();
+        const initialState = copy(data.values.get(REGISTRY));
+        const sentinel = 'secret-value-DO-NOT-PRINT';
+        data.credentials.set(CURRENT, sentinel);
+        data.credentials.set(LEGACY, sentinel);
+        data.credentials.set('connection.orphan.key.private-slot-id', sentinel);
+        data.calls.length = 0;
+        const absent = await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10);
+        assert.deepStrictEqual(absent, {
+            connectionCount: 1, selectedConnectionPresent: true, hasCredentialReference: false,
+            referencedRead: 'not-attempted', enumeration: 'available',
+            legacyAliasPresent: { current: true, old: true }, storedConnectionSlotCount: 1,
+        });
+        assert.ok(!data.calls.some(call => call.startsWith('secret.get:')), 'no reference means no secret read');
+        assert.deepStrictEqual(data.values.get(REGISTRY), initialState);
+        assert.ok(!JSON.stringify(absent).includes(sentinel));
+        assert.ok(!JSON.stringify(absent).includes('private-slot-id'));
+
+        await registry.storeKey(LEGACY_CONNECTION_ID, sentinel);
+        const present = await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10);
+        assert.strictEqual(present.referencedRead, 'present');
+        assert.strictEqual(present.hasCredentialReference, true);
+        assert.strictEqual(present.storedConnectionSlotCount, 2);
+        assert.ok(!JSON.stringify(present).includes(sentinel));
+        const originalGet = data.secrets.get;
+        data.secrets.get = async () => undefined;
+        assert.strictEqual((await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10)).referencedRead, 'missing');
+        data.secrets.get = async () => { throw new Error('exception-DO-NOT-PRINT'); };
+        const failed = await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10);
+        assert.strictEqual(failed.referencedRead, 'error');
+        assert.ok(!JSON.stringify(failed).includes('exception-DO-NOT-PRINT'));
+        data.secrets.get = async () => new Promise<string>(() => undefined);
+        assert.strictEqual((await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 5)).referencedRead, 'timeout');
+        data.secrets.get = originalGet;
+        const keys = data.secrets.keys;
+        data.secrets.keys = undefined as unknown as typeof keys;
+        const unsupported = await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10);
+        assert.strictEqual(unsupported.enumeration, 'unsupported');
+        assert.strictEqual(unsupported.legacyAliasPresent, null);
+        assert.strictEqual(unsupported.storedConnectionSlotCount, null);
+        data.secrets.keys = async () => { throw new Error('enumeration-DO-NOT-PRINT'); };
+        const enumerationError = await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 10);
+        assert.strictEqual(enumerationError.enumeration, 'error');
+        assert.ok(!JSON.stringify(enumerationError).includes('enumeration-DO-NOT-PRINT'));
+        data.secrets.keys = async () => new Promise<string[]>(() => undefined);
+        assert.strictEqual((await registry.inspectCredentialStorage(LEGACY_CONNECTION_ID, 5)).enumeration, 'timeout');
+        data.secrets.keys = keys;
+        const noSelection = await registry.inspectCredentialStorage(undefined, 10);
+        assert.strictEqual(noSelection.selectedConnectionPresent, false);
+        assert.strictEqual(noSelection.referencedRead, 'not-attempted');
+        await registry.dispose();
+    });
+
     test('simultaneous bootstrap resolves profile identity before either Memento receives the other window’s writes', async () => {
         const client = (active: string) => {
             let candidates: string[] | undefined;
@@ -343,7 +448,8 @@ suite('connection registry', () => {
             populateLegacy(data);
             data.failure.at = failureAt;
             const interrupted = new ConnectionRegistry(data.state, data.secrets);
-            await assert.rejects(interrupted.initialize(), /Injected failure/);
+            const secretRead = baseline.calls[failureAt - 1].startsWith('secret.get:');
+            await assert.rejects(interrupted.initialize(), secretRead ? /SecretStorage/ : /Injected failure/);
             if (!data.values.has(REGISTRY)) {
                 assert.strictEqual(data.credentials.get(LEGACY), 'sk-original', `failure ${failureAt}`);
                 for (const key of MIGRATED_KEYS) assert.ok(data.values.has(key), `failure ${failureAt}: ${key}`);
@@ -369,7 +475,7 @@ suite('connection registry', () => {
         const data = fixture('sk-original');
         data.failure.at = 2; // registry get succeeded; primary key read fails.
         const registry = new ConnectionRegistry(data.state, data.secrets);
-        await assert.rejects(registry.initialize(), /Injected failure/);
+        await assert.rejects(registry.initialize(), /SecretStorage/);
         assert.strictEqual(data.values.has(REGISTRY), false);
         assert.strictEqual(data.credentials.get(CURRENT), 'sk-original');
         data.failure.at = -1;
@@ -618,7 +724,11 @@ suite('connection registry', () => {
         data.credentials.set(CURRENT, 'sk-other');
         data.credentials.set(LEGACY, 'sk-other-legacy');
         data.failure.at = data.calls.length + 1;
-        await assert.rejects(registry.readKey(LEGACY_CONNECTION_ID), /Injected failure/);
+        await assert.rejects(registry.readKey(LEGACY_CONNECTION_ID), (error: Error) => {
+            assert.match(error.message, /SecretStorage/);
+            assert.doesNotMatch(error.message, /Injected failure|secret.get/);
+            return true;
+        });
         data.failure.at = -1;
         assert.strictEqual(await registry.readKey(LEGACY_CONNECTION_ID), 'sk-existing');
         await registry.clearKey(LEGACY_CONNECTION_ID);

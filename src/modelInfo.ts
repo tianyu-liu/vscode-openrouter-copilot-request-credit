@@ -681,7 +681,7 @@ function pricingTableMarkdown(columns: PriceColumn[]): string {
 /**
  * The global output-reserve policy (settings `openrouterCopilot.outputReserve*`):
  * a target share of the served window, bounded below and above by fixed token
- * limits. The ratio scales the reserve with the window (12.5% ≈ 131K on a
+ * limits. The ratio scales the reserve with the window (12.5% reserves ~125K on a
  * 1M-token window), the lower limit keeps tiny windows sane and the upper limit
  * stops huge windows from reserving an absurd share. Token sizes are decimal
  * (1K = 1000, 1M = 1,000,000), like every other size in this module. The upper

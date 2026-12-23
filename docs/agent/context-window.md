@@ -30,8 +30,8 @@ below 256K is honored in full, and a larger one, e.g. 300K, is lowered to 256K) 
 emit only wastes input. An absent cap or OpenRouter's **synthetic** `max_completion_tokens` (an exact
 `floor(window × 0.9)` (83 entries) or `floor(window × 0.8)` (23) for providers that declare no real
 cap; always above half the window, which is the trust test) instead gets `window × percent`, clamped
-to `[minTokens, maxTokens]`: with the defaults (**12.5%**, **16384**, **262144**) that is ~131K on a
-1M-token window, a 16K floor for small windows and a 256K ceiling for huge ones (with no
+to `[minTokens, maxTokens]`: with the defaults (**12.5%**, **16384**, **262144**) that is ~125K on a
+1,000,000-token window (131,072 on a 1,048,576-token binary-1M window), a 16K floor for small windows and a 256K ceiling for huge ones (with no
 window at all, the ceiling applies). This departs from Copilot's **native OpenRouter provider**, which
 clamps a synthetic cap to `floor(window / 2)` with a 16K fallback (`resolveModelCapabilities`:
 `u = Math.min(l, Math.floor(c / 2))` with `l = cap ?? 16e3`), leaving a 1M-window model with a

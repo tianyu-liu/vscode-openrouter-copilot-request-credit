@@ -16,8 +16,22 @@ and [font generator](../../scripts/build-status-icons.py).
   `openrouterCopilot.manage` and `openrouterCopilot.pasteTemplate` open the panel;
   `openrouterCopilot.clearTemplate` clears the selected connection's request. The status bar opens the
   panel through runtime-only `openrouterCopilot.show`. It lists enabled and opted-in direct key budgets
-  in registry order, with the connection names in the tooltip. Theme changes update the icon without
-  another account fetch. Credit refresh is single-flight per connection; a superseding refresh aborts
+  in registry order, with queried budget details in the tooltip. `/key` data prefers the server's
+  `effective_budget.remaining_usd`; the UI shows every simultaneous constraint with source, limit, counted
+  spend, remaining amount, period, reset, and BYOK handling. The panel groups reported rows by workspace, member, and API key,
+  with the direct key limit last. Rows of the same scope retain server order. Workspace defaults are
+  grouped by whose spend they measure. The account balance, when readable, sits above the table.
+  The panel marks the server-reported effective budget. Amounts are displayed per connection,
+  and a member or workspace limit can recur for multiple keys. `/key`
+  usage is per-key, while panel budget counted spend may aggregate other keys. Weekly reset follows
+  OpenRouter's UTC Monday schedule; the displayed reset time comes from
+  server `resets_at`; lifetime budgets have no reset. The panel shows the account balance when the same
+  key can read `/credits`, regardless of its applicable budgets. The status bar falls back to that
+  balance when `budgets: []` and `effective_budget: null` confirm the key is uncapped. Missing or
+  malformed budget data is reported as unknown. Legacy own-key
+  cap fallback is allowed only when new metadata is absent; inherited budgets must be labeled unknown.
+  Direct connections do not use local estimates or local spending-limit/reset/BYOK controls. Theme
+  changes update the icon without another account fetch. Credit refresh is single-flight per connection; a superseding refresh aborts
   that connection's older run. Session spend updates are event-driven through connection-tagged `onTurnCost`.
 - [connections.ts](../../src/connections.ts) — `ConnectionRegistry` stores named definitions in
   `connectionRegistry.v1`. IDs are permanent (`default-openrouter` for the migrated connection; UUIDs
@@ -97,6 +111,12 @@ credentials/query/fragments, and allow API paths such as `/v1`. API type is edit
 Direct OpenRouter fixes the base URL; conversion to OpenRouter proxy drops inherited manual models.
 Clear a saved credential before changing its endpoint, or explicitly replace it in the same save.
 
+Connection metadata and credential slot references live in the registry on the host running the
+extension. In desktop Remote SSH/WSL, the SecretStorage API accesses client-side saved secrets (see
+[Persisting secrets](https://code.visualstudio.com/api/advanced-topics/remote-extensions#persisting-secrets)),
+but connection references are not shared automatically. A host-specific registry may therefore lack
+a reference to a client-side secret.
+
 First initialization copies the existing primary `openrouterApiKey` (or old `openrouterCopilot.apiKey`)
 and `requestTemplate`, `contextCaps`, `contextCapsBase`, `contextMarginPercent`, `sessionCosts`, and
 `parentSession` into **OpenRouter: RC**, ID `default-openrouter`. It also copies the four old connection
@@ -108,12 +128,16 @@ available name (case-insensitive). Users can edit these names before saving.
 
 ## Settings
 
-The nine contributed application settings remain for compatibility. Five are shared:
-`creditRefreshIntervalMinutes`, `sanitizeBase64Content`, `outputReservePercent` (default 12.5, range
-1–50), `outputReserveMinTokens` (default 16384), and `outputReserveMaxTokens` (default 262144).
+The ten contributed application settings remain for compatibility. Six are shared:
+`creditRefreshIntervalMinutes`, `statusBarBudgetDisplay` (`remaining` | `usage`),
+`sanitizeBase64Content`, `outputReservePercent` (default 12.5, range 1–50),
+`outputReserveMinTokens` (default 16384), and `outputReserveMaxTokens` (default 262144).
 They have controls in **Settings**. The four former global connection settings (`creditLimit`,
-`creditResetPeriod`, `creditIncludeByok`, `hideUnavailableModels`) are deprecated migration inputs;
-after migration the panel edits their equivalents in the selected connection definition.
+`creditResetPeriod`, `creditIncludeByok`, `hideUnavailableModels`) retain their identifiers and shape.
+The first three are legacy local-estimate controls: saved values remain available for dormant
+`gateway`/`openai-compatible` records, but direct OpenRouter display ignores them. `hideUnavailableModels`
+remains a migration input; after migration the panel edits the equivalent in the selected connection
+definition. Legacy local-estimate descriptions and deprecation notices must make this boundary clear.
 
 Request templates live in connection state and remain paste-apply JSON. The released extension exposes
 only `openrouter` connections. The registry retains `gateway` and `openai-compatible` records and their

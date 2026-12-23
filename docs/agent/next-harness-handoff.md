@@ -1,6 +1,6 @@
 # Next agent harness handoff
 
-Checkpoint: **2026-11-18**, direct-only **0.5.0**. Record `git rev-parse HEAD`, the worktree state,
+Checkpoint: **2026-12-23**, direct-only **0.5.2**. Record `git rev-parse HEAD`, the worktree state,
 and the VSIX checksum before testing a candidate. Read [AGENTS.md](../../AGENTS.md) and
 [verification status](verification.md) for scope and existing evidence.
 
@@ -8,13 +8,13 @@ and the VSIX checksum before testing a candidate. Read [AGENTS.md](../../AGENTS.
 
 - Each named connection has its own SecretStorage key, request template, native model group, and
   spend history. The API base URL is fixed to `https://openrouter.ai/api/v1`.
-- **Settings → Group management** edits name, key, and enabled state. Leaving the key field blank
+- **Settings → Connections** edits name, key, and enabled state. Leaving the key field blank
   retains the saved key. **Clear key** removes it. Open **Manage provider** after upgrading to set
   up the initial native group or adopt the existing group in the active VS Code profile.
 - The selected panel tab controls editing. The selected Copilot model group controls routing.
   A rename preserves the connection ID, but users may need to reselect the model in Copilot.
 - Enabled connections with a saved key can contribute a status-bar amount. Connection tabs
-  control inclusion. Shared settings switches between **Remaining** and **Usage**.
+  control inclusion. Shared settings switches between **Remaining balance** and **Usage in the budget period**.
 - Production discovery, routing, and the panel accept only direct OpenRouter connections.
   Saved `gateway` and `openai-compatible` records and associated data are preserved in place.
   Internal tests can still exercise the retained adapters.

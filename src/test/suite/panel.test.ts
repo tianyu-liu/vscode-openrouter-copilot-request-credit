@@ -3,10 +3,11 @@ import * as vscode from "vscode";
 import { runInNewContext } from "vm";
 import type { ConnectionDefinition } from "../../connections";
 import { handlePanelMessage, PanelDeps, PanelRenderOptions, renderPanel, renderPanelHtml, renderSessionCosts } from "../../panel";
+import { sendPanelRefresh } from "../../extension";
 import { resetTranslator, setTranslator } from "../../i18n";
 import { SessionCost, stripTemplateComments, UNATTRIBUTED_SESSION_ID } from "../../provider";
 import { KEY_SECRET } from "../../storage";
-import { KeyInfo } from "../../logic";
+import { formatLocalDateTime, KeyBudget, KeyInfo } from "../../logic";
 
 const BASE_INFO: KeyInfo = {
     label: "sk-or-v1-test...test",
@@ -19,6 +20,19 @@ const BASE_INFO: KeyInfo = {
     usage_monthly: 40,
     is_free_tier: false,
 };
+
+function budgetFixture(overrides: Partial<KeyBudget> = {}): KeyBudget {
+    return {
+        scope: 'api_key', guardrail_id: 'guardrail-test', budget_id: 'budget-test',
+        limit_usd: 20, spend_usd: 3, remaining_usd: 17,
+        reset_interval: 'daily', resets_at: '2026-11-26T00:00:00Z', include_byok: false,
+        ...overrides,
+    };
+}
+
+function budgetInfo(budgets = [budgetFixture()], effective = budgets[0]): KeyInfo {
+    return { ...BASE_INFO, budgets, effective_budget: effective };
+}
 
 function render(overrides: Partial<PanelRenderOptions> = {}, allowProxyConnections = false): string {
     return renderPanelHtml({
@@ -70,7 +84,7 @@ suite("renderSessionCosts", () => {
 
     test("the footer says up to 10 sessions are kept, and that they persist", () => {
         const html = renderSessionCosts([sessionFixture()]);
-        assert.ok(html.includes("Up to 10 recent chats are stored locally and shown newest first."), html);
+        assert.ok(html.includes("<strong>Local history</strong> shows up to 10 chats, most recently used first."), html);
     });
 
     test("one collapsible row per session, with the newest expanded", () => {
@@ -195,7 +209,7 @@ suite("renderSessionCosts", () => {
         const when = new Date(2026, 8, 22, 1, 30, 5).getTime();
         const html = renderSessionCosts([sessionFixture({ updatedAt: when })]);
         assert.ok(html.includes("sessiontime"), "the timestamp is rendered");
-        assert.match(html, /2026\/09\/22 01:30:05/, html);
+        assert.match(html, /2026\/09\/22 01:30:05<\/span>/, html);
     });
 
     test("omits the timestamp when updatedAt is not a plausible clock value", () => {
@@ -206,7 +220,7 @@ suite("renderSessionCosts", () => {
     test("a chat-only list is unchanged: no unattributed entry or note", () => {
         const html = renderSessionCosts([sessionFixture(), sessionFixture({ sessionId: "copilot-chat:b", paid: 0.002 })]);
         assert.ok(!html.includes("Unattributed"), "no bucket row for harness-owned spend");
-        assert.ok(!html.includes("This spend came from requests without a Copilot chat identifier."), "and no bucket note in the footer");
+        assert.ok(!html.includes("<strong>Unattributed spend</strong>"), "and no bucket note in the footer");
     });
 
     test("spend with no chat id renders as a labelled Unattributed entry", () => {
@@ -217,7 +231,7 @@ suite("renderSessionCosts", () => {
         assert.strictEqual((html.match(/<details/g) ?? []).length, 2, "one row per chat plus the bucket");
         assert.ok(html.includes("Unattributed (no chat id)"), "the bucket is labelled");
         assert.ok(!html.includes("OpenRouter session <code>unattributed"), "the bucket is not described as an OpenRouter session");
-        assert.ok(html.includes("This spend came from requests without a Copilot chat identifier."), "the bucket explains itself");
+        assert.ok(html.includes("<strong>Unattributed spend</strong> comes from requests without a Copilot chat ID."), "the bucket explains itself");
     });
 
     test("the bucket is expanded when it is the only entry", () => {
@@ -261,7 +275,13 @@ suite("renderPanelHtml", () => {
         const connection = html.slice(html.indexOf('id="panel-connection"'), html.indexOf('<script nonce='));
         assert.ok(settings.includes('id="key"') && settings.includes('id="connectionForm"'));
         assert.ok(settings.includes('id="outputReservePercent"') && settings.includes('id="refreshInterval"'));
-        for (const text of ['Credit usage', 'Session spend', 'Custom request']) assert.ok(connection.includes(text));
+        const headings = [...connection.matchAll(/<h2\b[^>]*>([^<]+)<\/h2>/g)].map(match => match[1]);
+        assert.deepStrictEqual(headings, ['Budget and usage', 'Session spend', 'Custom request', 'Model picker']);
+        assert.doesNotMatch(connection, /href="#(?:credit-usage|session-spend|custom-request)"/);
+        assert.match(connection, /id="showBudgetInStatusBar"[^>]*> Show this key’s budget or usage in the status bar[\s\S]*?id="creditUsage"/);
+        assert.match(connection, /id="showBudgetInStatusBar" aria-describedby="statusBarBudgetNote"/);
+        assert.ok(connection.includes('id="statusBarBudgetNote"><li><strong>Remaining balance</strong> mode shows '
+            + 'only the amount left in the budget marked <strong>Limiting</strong>'));
         assert.ok(!connection.includes('id="key"') && !connection.includes('id="outputReservePercent"'));
     });
 
@@ -295,12 +315,11 @@ suite("renderPanelHtml", () => {
         assert.ok(!html.includes("type: 'saveKey'"));
     });
 
-    test("marks the remaining figure as exhausted for an exhausted guardrail", () => {
-        const exhausted: KeyInfo = { ...BASE_INFO, usage_daily: 10 };
+    test("marks the highlighted budget's remaining figure as exhausted", () => {
+        const exhausted = budgetInfo([budgetFixture({ spend_usd: 21.25, remaining_usd: -1.25 })]);
         const html = render({ info: exhausted });
-        assert.ok(html.includes('class="remainingline exhausted"'));
-        const ok = render({ info: BASE_INFO });
-        assert.ok(!ok.includes('remainingline exhausted"'));
+        assert.match(html, /<tr class="effective-budget exhausted">[\s\S]*?<td class="budget-left">\$-1\.25<\/td>/);
+        assert.ok(!render({ info: budgetInfo() }).includes('effective-budget exhausted"'));
     });
 
     test("renders an error banner only when an error message is supplied", () => {
@@ -310,41 +329,137 @@ suite("renderPanelHtml", () => {
         assert.ok(!withoutErr.includes('<div class="errbanner">'));
     });
 
-    test("keeps reset period and BYOK controls editable when the guardrail is disabled", () => {
-        const disabled = render({ info: BASE_INFO, limit: 0 });
-        assert.ok(disabled.includes('<select id="resetPeriod" aria-label="Spending limit reset period"'));
-        assert.ok(disabled.includes('<input type="checkbox" id="includeByok" checked title='));
-        const enabled = render({ info: BASE_INFO });
-        assert.ok(enabled.includes('<select id="resetPeriod" aria-label="Spending limit reset period"'));
-        assert.ok(enabled.includes('id="includeByok" checked title='));
+    test("direct connections never expose local estimate controls", () => {
+        for (const info of [undefined, BASE_INFO, budgetInfo(), { ...BASE_INFO, limit: 25 }]) {
+            const html = render({ info, limit: 10, resetPeriod: 'weekly', includeByok: true });
+            for (const id of ['limit', 'resetPeriod', 'includeByok']) {
+                assert.ok(!html.includes(`id="${id}"`), `${id} is absent`);
+            }
+            assert.ok(!html.includes("post('saveLimit'"));
+            assert.ok(!html.includes("Spending limit"));
+        }
     });
 
-    test("auto mode disables the ignored local controls and seeds the key's own limit", () => {
-        const autoInfo: KeyInfo = {
-            ...BASE_INFO,
-            limit: 25,
-            limit_reset: "daily",
-            limit_remaining: 17,
-            include_byok_in_limit: false,
-        };
-        const html = render({ info: autoInfo, maskedKey: "sk...", limit: 10 });
-        assert.ok(html.includes('id="limit" min="0" step="0.01" value="25" disabled'), html);
-        assert.ok(
-            html.includes('<select id="resetPeriod" aria-label="Spending limit reset period" title="How often the local spending limit resets" disabled>'),
-            "the local reset period is disabled"
-        );
-        assert.match(html, /id="includeByok"\s+disabled/, "the checkbox is read-only");
-        assert.ok(!html.includes('id="includeByok" checked'), "the key's include_byok_in_limit=false is shown honestly");
-        assert.ok(html.includes("Include BYOK usage (set on the key)"));
-        assert.ok(html.includes("OpenRouter enforces this key’s spending limit."));
-        const included: KeyInfo = { ...autoInfo, include_byok_in_limit: true };
-        assert.ok(render({ info: included }).includes('id="includeByok" checked '), "the key's true flag renders checked");
+    test("orders readable levels from account to key and keeps the server-selected Limiting marker", () => {
+        const key = budgetFixture();
+        const member = budgetFixture({ scope: 'member', budget_id: 'member-cap', limit_usd: 50,
+            spend_usd: 47, remaining_usd: 3, reset_interval: 'weekly',
+            resets_at: '2026-11-29T03:30:00Z', include_byok: true });
+        const workspace = budgetFixture({ scope: 'workspace', budget_id: 'workspace-cap', limit_usd: 100,
+            spend_usd: 25, remaining_usd: 75, reset_interval: null, resets_at: null });
+        const fetchedAt = new Date('2026-11-25T09:00:00Z');
+        const html = render({ info: budgetInfo([key, member, workspace], member), fetchedAt,
+            accountCredits: { total_credits: 50, total_usage: 12.5 } });
+        assert.ok(!html.includes('<div class="remainingline'));
+        assert.ok(!html.includes('Showing OpenRouter’s effective budget.'));
+        const table = html.match(/<table class="rows budgets">[\s\S]*?<\/table>/)![0];
+        for (const label of ['Guardrail / key limit', 'Period', 'Limit', 'Spent', 'Left', 'Reset', 'BYOK']) {
+            assert.ok(table.includes(`<th scope="col">${label}</th>`), label);
+        }
+        for (const value of ['Key guardrail', 'Member guardrail', 'Workspace budget', '$20.00', '$47.00', '$75.00', 'No reset']) {
+            assert.ok(table.includes(value), value);
+        }
+        assert.deepStrictEqual([...table.matchAll(/<th scope="row" class="budget-scope"><span>([^<]+)<\/span>/g)].map(match => match[1]),
+            ['Workspace budget', 'Member guardrail', 'Key guardrail']);
+        assert.strictEqual((table.match(/class="effective-budget"/g) ?? []).length, 1);
+        const effective = table.match(/<tr class="effective-budget">[\s\S]*?<\/tr>/)![0];
+        assert.ok(effective.includes('aria-label="Limiting: OpenRouter uses this budget to determine '
+            + 'how much this key can spend."'));
+        assert.match(effective, /<span>Member guardrail<\/span> <span class="budget-marker limiting"/);
+        assert.ok(effective.includes('<td class="budget-left">$3.00</td>'));
+        assert.ok(!table.includes('>Shared</span>'));
+        assert.ok(table.includes(`<td>${formatLocalDateTime(member.resets_at!)}</td>`), 'uses the server reset timestamp');
+        assert.ok(html.includes(`Last refreshed ${formatLocalDateTime(fetchedAt, true)}</span>`));
+        const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        const timeZoneNote = timeZone && !/^[+-]/.test(timeZone)
+            ? `All times in ${timeZone}` : 'All times use the extension host’s local time';
+        assert.strictEqual(html.split(timeZoneNote).length - 1, 1);
+        const refreshMeta = html.match(/<div class="refresh-meta">[\s\S]*?<\/div>/)![0];
+        assert.ok(refreshMeta.includes('Last refreshed') && refreshMeta.includes(timeZoneNote));
+        assert.ok(!html.includes('Rolling 7-day window'));
+        assert.deepStrictEqual([...table.matchAll(/scope="rowgroup" colspan="7">\s*([^<]+) <span>/g)]
+            .map(match => match[1]), ['Workspace', 'Member', 'API key']);
+        assert.ok(!html.includes('<strong>Workspace default</strong>'));
+        assert.ok(!html.includes('<strong>Key limit</strong>'));
+        const usage = html.match(/<table class="rows" aria-describedby="keyUsageHelp">[\s\S]*?<\/table>/)![0];
+        assert.ok(usage.includes('Key usage') && usage.includes('$3.42'));
+        assert.ok(html.indexOf(usage) < html.indexOf(table), 'key usage precedes applicable budgets');
+        assert.match(html, /<dt>OpenRouter account balance<\/dt><dd>\$37\.50<\/dd>/);
+        const balanceIndex = html.indexOf('class="account-credits"');
+        assert.ok(html.indexOf(usage) < balanceIndex && balanceIndex < html.indexOf(table));
+        assert.ok(!usage.includes('$47.00'), 'shared budget spend never replaces key usage');
+        assert.ok(!usage.includes(' hl'), 'key usage is never highlighted as aggregate budget spend');
+        assert.match(html, /<\/table><\/div>\s*<ul class="helptext notes" id="keyUsageHelp">/);
+        assert.match(html, /<li><strong>BYOK \(Bring Your Own Key\)<\/strong> uses a model provider key configured in OpenRouter\./);
+        assert.ok(html.includes('Included counts both OpenRouter credit spend and BYOK spend. Excluded counts OpenRouter credit spend only.'));
     });
 
-    test("weekly guardrail labels its trailing window instead of a Monday reset", () => {
-        const html = render({ info: BASE_INFO, resetPeriod: "weekly" });
-        assert.ok(html.includes("Rolling 7-day window"), html);
-        assert.ok(!html.includes("Next reset:"), "no fictional Monday reset date");
+    test("distinguishes all six budget sources", () => {
+        const scopes: KeyBudget['scope'][] = ['workspace_default_member', 'workspace_default_key', 'member',
+            'api_key', 'workspace', 'key_limit'];
+        const budgets = scopes.map((scope, index) => budgetFixture({ scope, budget_id: `scope-${index}` }));
+        const html = render({ info: budgetInfo(budgets) });
+        const table = html.match(/<table class="rows budgets">[\s\S]*?<\/table>/)![0];
+        assert.deepStrictEqual([...table.matchAll(/<th scope="row" class="budget-scope"><span>([^<]+)<\/span>/g)].map(match => match[1]),
+            ['Workspace budget', 'Member guardrail', 'Workspace member default guardrail',
+                'Key guardrail', 'Workspace key default guardrail', 'Key limit']);
+        assert.ok(html.includes('<strong>Workspace default</strong>'));
+        assert.ok(html.includes('<strong>Key limit</strong> is set directly on this key in OpenRouter.'));
+    });
+
+    test("partial responses show just the readable group, without an inferred account or guardrail", () => {
+        const keyDefault = budgetFixture({ scope: 'workspace_default_key' });
+        const html = render({ info: { ...BASE_INFO, budgets: [keyDefault, { scope: 'unrecognized' }],
+            effective_budget: keyDefault } });
+        const table = html.match(/<table class="rows budgets">[\s\S]*?<\/table>/)![0];
+        assert.strictEqual((table.match(/scope="rowgroup"/g) ?? []).length, 1);
+        assert.ok(table.includes('API key <span>Spend on this key alone</span>'));
+        assert.ok(!html.includes('<dl class="account-credits'));
+        assert.ok(!table.includes('Workspace-wide guardrail'));
+        assert.ok(html.includes('Some applicable budgets could not be read'));
+    });
+
+    test("renders negative native remaining and a lifetime reset honestly", () => {
+        const cap = budgetFixture({ remaining_usd: -1.25, spend_usd: 21.25,
+            reset_interval: null, resets_at: null });
+        const html = render({ info: budgetInfo([cap]) });
+        assert.ok(html.includes('<td class="budget-left">$-1.25</td>'), html);
+        assert.ok(html.includes('<td>No reset</td>'));
+    });
+
+    test("unknown budget metadata stays unknown despite stored estimates or account balance", () => {
+        const html = render({ info: BASE_INFO, limit: 100,
+            accountCredits: { total_credits: 500, total_usage: 1 } });
+        assert.ok(!html.includes('<div class="remainingline'));
+        assert.ok(!html.includes('<table class="rows budgets">'));
+        assert.match(html, /<dt>OpenRouter account balance<\/dt><dd>\$499\.00<\/dd>/);
+        assert.ok(html.includes('OpenRouter did not provide enough information to determine this key’s budgets.'));
+    });
+
+    test("explicitly uncapped keys show the account balance source without local controls", () => {
+        const info = { ...BASE_INFO, budgets: [], effective_budget: null };
+        const html = render({ info, limit: 10, accountCredits: { total_credits: 50, total_usage: 12.5 } });
+        assert.match(html, /<dt>OpenRouter account balance<\/dt><dd>\$37\.50<\/dd>/);
+        assert.ok(!html.includes('$50.00'));
+        assert.ok(!html.includes('<div class="remainingline'));
+        assert.ok(!html.includes('<table class="rows budgets">'));
+        const unavailable = render({ info });
+        assert.ok(!unavailable.includes('<dl class="account-credits">'));
+        assert.ok(unavailable.includes('OpenRouter reports no applicable budgets for this key.'));
+        const depleted = render({ info, accountCredits: { total_credits: 50, total_usage: 50 } });
+        assert.match(depleted, /<dl class="account-credits exhausted">\s*<div class="account-balance"><dt>OpenRouter account balance<\/dt><dd>\$0\.00<\/dd>/);
+    });
+
+    test("escapes translated budget row text", () => {
+        setTranslator(message => message === 'Key guardrail' ? '<img src=x onerror="boom">' : message);
+        try {
+            const html = render({ info: budgetInfo() });
+            const table = html.match(/<table class="rows budgets">[\s\S]*?<\/table>/)![0];
+            assert.ok(table.includes('&lt;img src=x onerror=&quot;boom&quot;&gt;'));
+            assert.ok(!table.includes('<img src=x'));
+        } finally {
+            resetTranslator();
+        }
     });
 
     test("offers a separate Clear key action only when a key is set", () => {
@@ -374,29 +489,26 @@ suite("renderPanelHtml", () => {
         assert.strictEqual(reopened.element('outputReservePercent').value, '20');
     });
 
-    test("the output-reserve row uses a well-formed class attribute", () => {
+    test("the output reserve groups its fields with well-formed class attributes", () => {
         const html = render();
         const reserveStart = html.indexOf("Output reserve");
         const reserve = html.slice(reserveStart, html.indexOf("Prompt safeguard", reserveStart));
-        assert.ok(reserve.includes('<div class="keyline">'), "the reserve row uses the keyline class");
+        assert.ok(reserve.includes('<div class="reserve-fields">'), "the reserve fields share one group");
         assert.ok(!html.includes('class="keyline\''), "no stray quote inside the class attribute");
         assert.ok(!/<div class="[^"]*'/.test(html), "every div class attribute is closed with a double quote");
     });
 
     test("shows a neutral keyless state when there is no info", () => {
         const html = render();
-        assert.ok(html.includes("Save an API key in Settings to see credit usage."));
+        assert.ok(html.includes("Save an API key in Settings to see budgets and usage."));
         assert.ok(html.includes('<span class="muted">No key saved</span>'));
-        assert.ok(html.includes('You can save the connection before adding an OpenRouter API key.'));
+        assert.ok(html.includes('<strong>API keys</strong> can be added after saving the connection.'));
         assert.ok(!html.includes('No API key set'));
     });
 
     test("renders editable controls for all contributed settings without key details", () => {
         const html = render();
         for (const id of [
-            "limit",
-            "resetPeriod",
-            "includeByok",
             "refreshInterval",
             "sanitizeBase64",
             "hideUnavailableModels",
@@ -417,13 +529,12 @@ suite("renderPanelHtml", () => {
         assert.ok(html.includes('for="outputReserveMinTokens">Lower limit</label>'));
         assert.ok(html.includes('for="outputReserveMaxTokens">Upper limit</label>'));
         assert.ok(html.includes('title="Refresh usage data every 1 to 1440 minutes"'));
-        assert.ok(html.includes('aria-label="Spending limit reset period"'));
     });
 
     test("renders the custom request section, pre-filled from the saved template", () => {
         const template = { temperature: 0.2, provider: { quantizations: ["fp8"] } };
         const html = render({ template });
-        assert.ok(html.includes(">Custom request</div>"), "custom request section present");
+        assert.ok(html.includes('id="custom-request">Custom request</h2>'), "custom request section present");
         assert.ok(html.includes('id="saveTemplate" class="primary" type="button">Save request</button>'), "Save request button present");
         assert.ok(!html.includes('id="clearTemplate"'), "Clear button removed");
         const prefill = html.match(/templateDisplay: (.*),/);
@@ -431,12 +542,12 @@ suite("renderPanelHtml", () => {
         assert.ok(JSON.parse(prefill![1]).includes('"quantizations"'), "saved template JSON is pre-filled");
     });
 
-    test("renders the auto-refresh input merged with the updated line and no save button", () => {
+    test("keeps the refresh interval in Settings and puts the manual refresh above credit usage", () => {
         const html = render({ info: BASE_INFO, fetchedAt: new Date() });
         assert.ok(html.includes('id="refreshInterval"'), "auto-refresh interval input present");
         assert.ok(!html.includes('id="saveRefreshInterval"'), "save refresh interval button removed");
-        assert.ok(/<div class="keyline updatedline">/.test(html), "interval and updated line share one row");
-        assert.ok(html.includes("<span class=\"muted\">Updated "), "updated time present");
+        assert.match(html, /<div class="keyline updatedline">[\s\S]*?id="refresh"[\s\S]*?id="creditUsage"/);
+        assert.ok(html.includes("<span class=\"muted\">Last refreshed "), "updated time present");
     });
 
     test("escapes the template value before embedding into the script", () => {
@@ -456,7 +567,7 @@ suite("renderPanelHtml", () => {
     });
 
     test("places concise guidance with the relevant panel sections", () => {
-        const html = render();
+        const html = render({ sessions: [sessionFixture()] });
         const settingsStart = html.indexOf('<section class="tab-panel" id="panel-settings"');
         const connectionStart = html.indexOf('<section class="tab-panel" id="panel-connection"');
         const scriptStart = html.indexOf('<script nonce=');
@@ -466,16 +577,16 @@ suite("renderPanelHtml", () => {
         assert.ok(settings.includes('id="outputReservePercent"'), "reserve controls live in Settings");
         assert.ok(settings.includes('class="fieldgroup"'), "reserve fields are grouped");
         assert.ok(!settings.includes('class="sep"'), "spacing separates the reserve controls");
-        assert.ok(request.includes("When OpenRouter reports zero for a BYOK request"));
-        assert.ok(request.includes("Responses stream automatically"));
-        assert.ok(request.includes("A pasted <code>provider</code> object is sent as entered."));
+        assert.ok(request.includes("<strong>BYOK session costs</strong>"));
+        assert.ok(request.includes("<strong>Copilot</strong> supplies the model, conversation, and tools."));
+        assert.ok(request.includes("<strong>Provider routing</strong> uses the <code>provider</code> object as entered."));
         assert.ok(html.includes('aria-label="OpenRouter API key"'), "key input has an accessible name");
         assert.ok(html.includes('aria-label="Custom request JSON"'), "request editor has an accessible name");
         assert.ok(!html.includes("id=\"fn-"), "numbered internal footnote anchors are removed");
         assert.ok(!html.includes('id="panel-context"'), "the Context tab is retired");
     });
 
-    test("uses paragraphs for guidance and applies button styles by action", () => {
+    test("uses bulleted guidance and applies button styles by action", () => {
         const html = render({ maskedKey: "sk..." });
         const buttons = [...html.matchAll(/<button id="([^"]+)" class="([^"]+)"/g)];
         assert.deepStrictEqual(buttons.filter(match => match[2] === "primary").map(match => match[1]), [
@@ -485,20 +596,20 @@ suite("renderPanelHtml", () => {
             "addConnection", "clearKey", "cancelConnection", "repairModelGroup", "deleteConnection", "resetOutputReserve",
             "refresh",
         ]);
-        assert.ok(html.includes('<p class="helptext">VS Code stores your API key in SecretStorage.</p>'));
-        assert.ok(html.includes('<p class="helptext">Refresh to load credit usage.</p>'));
-        assert.ok(!html.includes('<ul class="helptext">'));
+        assert.ok(html.includes('<li><strong>Key storage</strong> uses VS Code SecretStorage.</li>'));
+        assert.ok(html.includes('<p class="helptext">Refresh to load budgets and usage.</p>'));
+        assert.ok(html.includes('<ul class="helptext notes">'));
         assert.ok(!html.includes('class="helptext connection-url"'), "the direct tab does not repeat its fixed URL");
     });
 
     test("request guidance states cache behavior and avoids blanket verbatim passthrough", () => {
         const html = render();
         assert.ok(
-            html.includes("Models with IDs starting with <code>anthropic/</code> or <code>~anthropic/</code> get a top-level 5-minute <code>cache_control</code>"),
+            html.includes("<strong>Anthropic caching</strong> defaults to a top-level 5-minute <code>cache_control</code> breakpoint for <code>anthropic/</code> and <code>~anthropic/</code>"),
             "anthropic auto cache_control footnote present"
         );
         assert.ok(
-            html.includes("A pasted <code>provider</code> object is sent as entered."),
+            html.includes("<strong>Provider routing</strong> uses the <code>provider</code> object as entered."),
             "provider routing passthrough is clear"
         );
         assert.ok(
@@ -609,17 +720,20 @@ function spyDeps(): {
 }
 
 suite("handlePanelMessage", () => {
-    test("saveKey with an empty field clears the key; otherwise trims/stores", async () => {
-        const cleared = spyDeps();
-        cleared.secrets.stored = "sk-old";
-        await handlePanelMessage({ type: "saveKey", value: "   " }, cleared.deps);
-        assert.strictEqual(cleared.secrets.stored, undefined);
-        assert.deepStrictEqual(cleared.infos, ["API key cleared."]);
-        assert.strictEqual(cleared.refreshes, 1);
-        assert.strictEqual(cleared.errors.length, 0);
-        assert.strictEqual(cleared.clearedKeys, 1);
-        assert.deepStrictEqual(cleared.setKeys, []);
+    test("saveKey ignores absent, non-string and empty credentials", async () => {
+        const saved = spyDeps();
+        saved.secrets.stored = "sk-old";
+        await handlePanelMessage({ type: "saveKey" }, saved.deps);
+        for (const value of [undefined, null, false, 42, {}, ["key"], "", "   "]) {
+            await handlePanelMessage({ type: "saveKey", value }, saved.deps);
+        }
+        assert.strictEqual(saved.secrets.stored, "sk-old");
+        assert.strictEqual(saved.refreshes, 0);
+        assert.strictEqual(saved.clearedKeys, 0);
+        assert.deepStrictEqual(saved.setKeys, []);
+    });
 
+    test("saveKey trims credentials and ignores unchanged masked values", async () => {
         const unchanged = spyDeps();
         unchanged.secrets.stored = "sk-old";
         await handlePanelMessage(
@@ -640,16 +754,34 @@ suite("handlePanelMessage", () => {
         assert.strictEqual(ok.clearedKeys, 0);
     });
 
+    test("stale local estimate messages cannot mutate direct or unspecified connections", async () => {
+        for (const connectionKind of [undefined, 'openrouter', 'gateway', 'openai-compatible'] as const) {
+            for (const allowProxyConnections of [false, true]) {
+                if (allowProxyConnections && connectionKind && connectionKind !== 'openrouter') continue;
+                const state = spyDeps();
+                state.deps.connectionKind = connectionKind;
+                for (const [type, value] of [['saveLimit', '25'], ['saveResetPeriod', 'weekly'],
+                    ['saveIncludeByok', false]] as const) {
+                    await handlePanelMessage({ type, connectionId: 'direct', value }, state.deps, allowProxyConnections);
+                }
+                assert.deepStrictEqual(state.updates, [], `${connectionKind}, allow proxies: ${allowProxyConnections}`);
+                assert.strictEqual(state.refreshes, 0);
+            }
+        }
+    });
+
     test("saveLimit rejects empty (would silently mean 0), negative, and non-numeric input", async () => {
         for (const value of ["", "   ", "-1", "abc"]) {
             const s = spyDeps();
-            await handlePanelMessage({ type: "saveLimit", value }, s.deps);
+            s.deps.connectionKind = 'gateway';
+            await handlePanelMessage({ type: "saveLimit", value }, s.deps, true);
             assert.deepStrictEqual(s.errors, ["Enter a limit of 0 or more."], `value ${JSON.stringify(value)}`);
             assert.strictEqual(s.updates.length, 0);
             assert.strictEqual(s.refreshes, 0);
         }
         const ok = spyDeps();
-        await handlePanelMessage({ type: "saveLimit", value: "25" }, ok.deps);
+        ok.deps.connectionKind = 'gateway';
+        await handlePanelMessage({ type: "saveLimit", value: "25" }, ok.deps, true);
         assert.deepStrictEqual(ok.updates, [["creditLimit", 25]]);
         assert.strictEqual(
             ok.refreshes,
@@ -660,21 +792,25 @@ suite("handlePanelMessage", () => {
 
     test("saveResetPeriod rejects unknown cadences", async () => {
         const bad = spyDeps();
-        await handlePanelMessage({ type: "saveResetPeriod", value: "hourly" }, bad.deps);
+        bad.deps.connectionKind = 'gateway';
+        await handlePanelMessage({ type: "saveResetPeriod", value: "hourly" }, bad.deps, true);
         assert.deepStrictEqual(bad.errors, ["Select a valid reset period."]);
         assert.strictEqual(bad.updates.length, 0);
         const ok = spyDeps();
-        await handlePanelMessage({ type: "saveResetPeriod", value: "weekly" }, ok.deps);
+        ok.deps.connectionKind = 'gateway';
+        await handlePanelMessage({ type: "saveResetPeriod", value: "weekly" }, ok.deps, true);
         assert.deepStrictEqual(ok.updates, [["creditResetPeriod", "weekly"]]);
     });
 
     test("saveIncludeByok requires an actual boolean", async () => {
         const bad = spyDeps();
-        await handlePanelMessage({ type: "saveIncludeByok", value: "false" }, bad.deps);
+        bad.deps.connectionKind = 'gateway';
+        await handlePanelMessage({ type: "saveIncludeByok", value: "false" }, bad.deps, true);
         assert.deepStrictEqual(bad.errors, ["Choose whether BYOK usage counts."]);
         assert.strictEqual(bad.updates.length, 0);
         const ok = spyDeps();
-        await handlePanelMessage({ type: "saveIncludeByok", value: false }, ok.deps);
+        ok.deps.connectionKind = 'gateway';
+        await handlePanelMessage({ type: "saveIncludeByok", value: false }, ok.deps, true);
         assert.deepStrictEqual(ok.updates, [["creditIncludeByok", false]]);
     });
 
@@ -918,7 +1054,7 @@ suite("renderPanelHtml presets section", () => {
 
     test("renders a preset dropdown whose default option loads no preset", () => {
         const html = render({ presets: PRESETS });
-        assert.ok(html.includes(">Presets</div>"), "section title is just Presets");
+        assert.match(html, /id="custom-request"[^>]*>Custom request<\/h2>[\s\S]*?id="presetOptions"[\s\S]*?id="template"/);
         assert.ok(html.includes('id="presetSelect"'), "dropdown present");
         assert.ok(html.includes("<option value=\"\" selected>No preset loaded</option>"), "no-preset default selected");
         assert.ok(html.includes('value="faster-glm-flash"'), "model preset option present");
@@ -1013,10 +1149,10 @@ suite("renderPanelHtml presets section", () => {
 
     test("preset guidance explains replacement and picker precedence", () => {
         const html = render();
-        assert.ok(html.includes('<p class="helptext">Selecting a preset replaces the saved request.'));
-        assert.ok(html.includes('The “No preset loaded” option clears it.'));
+        assert.ok(html.includes('<li><strong>Preset selection</strong> replaces the saved request.'));
+        assert.ok(html.includes('Choose “No preset loaded” to clear it.'));
         assert.ok(html.includes("<code>@preset/&lt;slug&gt;</code>"), "picker entry form documented");
-        assert.ok(html.includes("overriding the saved request’s preset"), "picker preset precedence documented");
+        assert.ok(html.includes("override the preset in the saved request"), "picker preset precedence documented");
     });
 });
 
@@ -1062,12 +1198,22 @@ function webviewHarness(
         setAttribute(name: string, value: string) { this.attributes[name] = value; }
         getAttribute(name: string) { return this.attributes[name]; }
         appendChild(element: Element) { this.options.push(element); }
-        focus() {}
+        scrollLeft = 0;
+        selectionStart: number | null = null;
+        selectionEnd: number | null = null;
+        selectionDirection = 'none';
+        focus() { activeElement = this; }
+        setSelectionRange(start: number, end: number, direction: string) {
+            this.selectionStart = start;
+            this.selectionEnd = end;
+            this.selectionDirection = direction;
+        }
         setCustomValidity(message: string) { this.validationMessage = message; }
         reportValidity() { return this.validationMessage === ''; }
         fire(type: string, event = {}) { for (const listener of this.listeners[type] ?? []) listener(event); }
     }
     const script = html.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/)!;
+    let activeElement: Element | undefined;
     const elements = new Map<string, Element>();
     const decode = (text: string) => text.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
     function readElements(markup: string) {
@@ -1076,6 +1222,7 @@ function webviewHarness(
             for (const attr of match[1].matchAll(/([\w-]+)="([^"]*)"/g)) element.attributes[attr[1]] = decode(attr[2]);
             element.value = element.attributes.value ?? '';
             element.type = element.attributes.type ?? '';
+            if (element.type === 'text') element.setSelectionRange(0, 0, 'none');
             element.placeholder = element.attributes.placeholder ?? '';
             element.checked = /(?:^|\s)checked(?:\s|$)/.test(match[1]);
             element.disabled = /(?:^|\s)disabled(?:\s|$)/.test(match[1]);
@@ -1113,7 +1260,9 @@ function webviewHarness(
         document: {
             currentScript: { nonce: script[1] },
             getElementById: (id: string) => elements.get(id),
-            querySelectorAll: () => tabs,
+            get activeElement() { return activeElement; },
+            querySelectorAll: (selector: string) => selector === '.table-scroll'
+                ? [...elements.values()].filter(el => el.attributes.class === 'table-scroll') : tabs,
             createElement: () => new Element(''),
         },
         window: { addEventListener: (type: string, listener: (event: unknown) => void) => {
@@ -1124,6 +1273,7 @@ function webviewHarness(
     });
     return {
         get state() { return state; },
+        get activeElement() { return activeElement; },
         documentId: script[1],
         html,
         messages,
@@ -1199,7 +1349,7 @@ suite('connection panel', () => {
         second.element('key').value = 'second-key';
         second.element('connectionForm').fire('submit', { preventDefault() {} });
         assert.deepStrictEqual([first.messages.at(-1), second.messages.at(-1)], ['a', 'b'].map((id, index) => ({
-            type: 'updateConnection', connectionId: id, value: {
+            type: 'updateConnection', connectionId: id, keySaveId: [first, second][index].documentId + ':1', value: {
                 name: id.toUpperCase(), kind: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', enabled: true,
                 apiKey: ['first-key', 'second-key'][index],
             },
@@ -1287,6 +1437,155 @@ suite('connection panel', () => {
         assert.ok(updated.element('template').value.includes('0.3'), 'new saved template replaces a stale draft');
     });
 
+    test('a pending switch keeps both saved baselines through refresh, replay and rejection', () => {
+        const first = { connections, selectedConnectionId: 'a', template: { temperature: 0.1 } };
+        const second = { connections, selectedConnectionId: 'b', template: { temperature: 0.2 } };
+        const b = webviewHarness(second);
+        b.element('template').value = '{"temperature":0.9}';
+        b.element('template').fire('input');
+        b.element('tab-connection-a').fire('click');
+        const a = webviewHarness(first, b.state);
+        a.element('template').value = '{"temperature":0.8}';
+        a.element('template').fire('input');
+        a.element('tab-connection-b').fire('click');
+        const pending = webviewHarness(first, a.state, false, a.html);
+        assert.strictEqual(pending.element('connectionLoading').hidden, false);
+        assert.strictEqual(pending.element('template').disabled, true);
+        assert.strictEqual(pending.element('panel-connection').hidden, true);
+        pending.receive({ type: 'panelRefresh', documentId: pending.documentId,
+            content: renderPanel({ ...first, credentialStatus: 'pending' }).live });
+        pending.receive({ type: 'connectionSelectionFailed', connectionId: 'b' });
+        assert.strictEqual(pending.element('connectionSelect').value, 'a');
+        assert.strictEqual(pending.element('template').disabled, false);
+        assert.strictEqual(pending.element('template').value, '{"temperature":0.8}');
+        assert.strictEqual(pending.element('tab-connection-a').attributes['aria-selected'], 'true');
+        pending.element('tab-connection-b').fire('click');
+        const restored = webviewHarness(second, pending.state);
+        assert.strictEqual(restored.element('template').value, '{"temperature":0.9}');
+        assert.strictEqual(restored.element('template').disabled, false);
+    });
+
+    test('pending and failed lookups never claim the user needs to save a key', () => {
+        for (const credentialStatus of ['pending', 'failed'] as const) {
+            const html = render({ credentialStatus });
+            assert.doesNotMatch(html, /Save an API key in Settings|>No key saved</);
+            assert.match(html, credentialStatus === 'pending' ? /Checking saved key/ : /Unable to read the saved key/);
+        }
+    });
+
+    test('live replacements preserve focus, selection and each accessible table’s scroll position', () => {
+        const options = { connections, selectedConnectionId: 'a', info: budgetInfo() };
+        const view = webviewHarness(options);
+        const receive = (content: Record<string, unknown>) =>
+            view.receive({ type: 'panelRefresh', documentId: view.documentId, content });
+        for (const [id, label, left] of [
+            ['usageTable', 'Key usage', 27], ['budgetTable', 'Applicable budgets', 53],
+        ] as const) {
+            const table = view.element(id);
+            assert.strictEqual(table.attributes.tabindex, '0');
+            assert.strictEqual(table.attributes.role, 'region');
+            assert.strictEqual(table.attributes['aria-label'], label);
+            table.scrollLeft = left;
+        }
+        for (const id of ['refresh', 'presetSelect', 'budgetTable', 'limitingBudget']) {
+            const previous = view.element(id);
+            previous.focus();
+            receive(renderPanel(options).live);
+            assert.notStrictEqual(view.element(id), previous);
+            assert.strictEqual(view.activeElement, view.element(id));
+            assert.strictEqual(view.element('usageTable').scrollLeft, 27);
+            assert.strictEqual(view.element('budgetTable').scrollLeft, 53);
+        }
+        const content = { sessionSpend: '<input type="text" id="filter" value="example">' };
+        receive(content);
+        view.element('filter').focus();
+        view.element('filter').setSelectionRange(1, 5, 'backward');
+        receive(content);
+        const filter = view.element('filter');
+        assert.strictEqual(view.activeElement, filter);
+        assert.deepStrictEqual([filter.selectionStart, filter.selectionEnd, filter.selectionDirection],
+            [1, 5, 'backward']);
+    });
+
+    test('sub-cent budget amounts are escaped and only exhausted balances are flagged', () => {
+        for (const remaining_usd of [0.001, -0.001]) {
+            const html = render({ info: budgetInfo([budgetFixture({ remaining_usd })]) });
+            assert.ok(html.includes(remaining_usd > 0 ? '>&lt;$0.01<' : '>-&lt;$0.01<'));
+            assert.strictEqual(html.includes('class="effective-budget exhausted"'), remaining_usd < 0);
+            assert.ok(!html.includes('$-0.00'));
+        }
+    });
+
+    for (const credentialStatus of ['present', 'missing', 'failed'] as const) {
+        test(`pending to ${credentialStatus} updates the live editor before draft persistence`, async () => {
+            const options = { connections, selectedConnectionId: 'a', template: { temperature: 0.2 } };
+            const pending = renderPanel({ ...options, credentialStatus: 'pending' });
+            const resolved = renderPanel({
+                ...options, credentialStatus, maskedKey: credentialStatus === 'present' ? 'new-mask' : undefined,
+            });
+            assert.strictEqual(pending.layout, resolved.layout);
+            const view = webviewHarness(options, {}, false, pending.html);
+            view.element('tab-connection-a').fire('click');
+            const editor = view.element('template');
+            const draft = '{"temperature":0.65}';
+            editor.value = draft;
+            editor.fire('input');
+            const before = view.state;
+            assert.ok(!JSON.stringify(before).includes('0.65'));
+            await sendPanelRefresh({
+                postMessage: async message => { view.receive(message); return true; },
+            }, pending.documentId, pending.live, resolved.live);
+            assert.strictEqual(view.element('template'), editor);
+            assert.strictEqual(editor.value, draft);
+            assert.strictEqual(view.state, before, 'the persistence timer has not run');
+            assert.strictEqual(view.element('savedKeyState').innerHTML, resolved.live.savedKeyState);
+            assert.strictEqual(view.element('keyHelp').innerHTML, resolved.live.keyHelp);
+            assert.strictEqual(view.element('creditUsage').innerHTML, resolved.live.creditUsage);
+            assert.strictEqual(view.element('key').placeholder,
+                credentialStatus === 'present' ? 'new-mask' : 'OpenRouter API key (sk-or-v1-...)');
+            if (credentialStatus === 'failed') assert.match(view.element('keyHelp').innerHTML, /Refresh to retry/);
+            view.flush();
+            assert.strictEqual(webviewHarness(options, view.state).element('template').value, draft);
+            if (credentialStatus !== 'missing') {
+                view.element('clearKey').fire('click');
+                assert.deepStrictEqual(view.messages.at(-1), { type: 'clearKey', connectionId: 'a' });
+            }
+        });
+    }
+
+    test('credential invalidation clears only the matching document and preserves drafts', () => {
+        const view = webviewHarness({ connections, selectedConnectionId: 'a', maskedKey: 'saved-mask' });
+        view.element('key').value = 'new-draft';
+        view.element('connectionName').value = 'Draft name';
+        const patch = (credentialStatus: 'pending' | 'present' | 'missing', documentId = view.documentId) => {
+            const { savedKeyState, keyHelp, maskedKey } = renderPanel({
+                credentialStatus, maskedKey: credentialStatus === 'present' ? '<new-mask>' : undefined,
+            }).live;
+            view.receive({ type: 'panelRefresh', documentId, content: { savedKeyState, keyHelp, maskedKey } });
+        };
+        patch('pending', 'old');
+        assert.strictEqual(view.element('key').placeholder, 'saved-mask');
+        patch('pending');
+        assert.match(view.element('savedKeyState').innerHTML, /Checking saved key…/);
+        assert.strictEqual(view.element('key').placeholder, 'OpenRouter API key (sk-or-v1-...)');
+        assert.strictEqual(view.element('keyHelp').innerHTML,
+            '<strong>API keys</strong> can be added after saving the connection.');
+        assert.strictEqual(view.element('key').value, 'new-draft');
+        assert.strictEqual(view.element('connectionName').value, 'Draft name');
+        patch('present', 'old');
+        assert.strictEqual(view.element('key').placeholder, 'OpenRouter API key (sk-or-v1-...)');
+        patch('present');
+        assert.strictEqual(view.element('key').placeholder, '<new-mask>');
+        assert.ok(!view.element('savedKeyState').innerHTML.includes('<new-mask>'));
+        assert.strictEqual(view.element('key').value, 'new-draft');
+        assert.strictEqual(view.element('connectionName').value, 'Draft name');
+        view.element('clearKey').fire('click');
+        assert.deepStrictEqual(view.messages.at(-1), { type: 'clearKey', connectionId: 'a' });
+        patch('missing');
+        assert.strictEqual(view.element('key').placeholder, 'OpenRouter API key (sk-or-v1-...)');
+        assert.match(view.element('savedKeyState').innerHTML, /No key saved/);
+    });
+
     test('live usage updates preserve the active editor and its transient key', () => {
         const options = { connections, selectedConnectionId: 'a', template: { temperature: 0.2 } };
         const view = webviewHarness(options);
@@ -1305,7 +1604,7 @@ suite('connection panel', () => {
         view.receive({ ...refresh, documentId: 'stale-document' });
         assert.strictEqual(view.element('creditUpdated').innerHTML, '');
         view.receive({ ...refresh, documentId: view.documentId });
-        assert.match(view.element('creditUpdated').innerHTML, /Updated/);
+        assert.match(view.element('creditUpdated').innerHTML, /Last refreshed/);
         assert.match(view.element('sessionSpend').innerHTML, /2 calls/);
         assert.strictEqual(view.element('connectionName').value, 'New model group');
         assert.strictEqual(view.element('newConnectionHint').hidden, false);
@@ -1459,6 +1758,37 @@ suite('connection panel', () => {
         assert.strictEqual(view.element('key').value, '');
         view.element('connectionForm').fire('submit', { preventDefault() {} });
         assert.ok(!('apiKey' in (view.messages.at(-1)!.value as object)), 'blank input retains the real key');
+    });
+
+    test('only a successful save of the current password clears it before a rename', async () => {
+        const view = webviewHarness({ connections, selectedConnectionId: 'a' });
+        const key = view.element('key');
+        const submit = () => {
+            view.element('connectionForm').fire('submit', { preventDefault() {} });
+            return view.messages.at(-1)! as unknown as Parameters<typeof handlePanelMessage>[0];
+        };
+        const { deps } = spyDeps();
+        deps.finishKeySave = (keySaveId, saved) => view.receive({
+            type: 'keySaveResult', connectionId: 'a', keySaveId, saved,
+        });
+        key.value = '  replacement-key  ';
+        deps.updateConnection = async () => { throw new Error('save failed'); };
+        await assert.rejects(handlePanelMessage(submit(), deps), /save failed/);
+        assert.strictEqual(key.value, '  replacement-key  ');
+
+        deps.updateConnection = async (_id, _patch, apiKey) => assert.strictEqual(apiKey, 'replacement-key');
+        await handlePanelMessage(submit(), deps);
+        assert.strictEqual(key.value, '');
+        view.element('connectionName').value = 'Renamed';
+        assert.ok(!('apiKey' in (submit().value as object)));
+
+        key.value = 'replacement-key';
+        const saving = handlePanelMessage(submit(), deps);
+        key.value = 'unsent-key';
+        key.fire('input');
+        await saving;
+        assert.strictEqual(key.value, 'unsent-key');
+        assert.ok(!JSON.stringify(view.state).includes('unsent-key'));
     });
 
     test('saved key masks stay in the field hint and are never sent as replacement credentials', () => {
@@ -1715,8 +2045,8 @@ suite('connection panel', () => {
             assert.ok(!html.includes(`id="${id}"`));
         }
         assert.ok(!html.includes('Cheap') && !html.includes('Default lane'));
-        assert.ok(html.includes('Session spend') && html.includes('reported cost are tracked locally'));
-        assert.ok(html.includes('The proxy supplies the available models'));
+        assert.ok(html.includes('Session spend') && html.includes('reported costs are tracked locally'));
+        assert.ok(html.includes('appear once the proxy supplies its available catalog'));
     });
 
     test('default names avoid disabled and case-insensitive collisions while custom names stay editable', () => {
@@ -1749,7 +2079,8 @@ suite('connection panel', () => {
         const html = render({ connections: [connectionFixture('local', 'openai-compatible')], selectedConnectionId: 'local' }, true);
         assert.ok(!html.includes('id="manualModels"') && !html.includes('id="saveManualModels"'));
         assert.ok(html.includes('keeps its previous behavior until you save it as an OpenRouter proxy'));
-        assert.ok(html.includes('Direct OpenRouter credit and preset APIs are not called through a proxy'));
+        assert.ok(html.includes('<strong>Proxy usage</strong> and reported costs are tracked locally by session.'));
+        assert.ok(!html.includes('id="creditUsage"'));
         assert.ok(!html.includes('id="presetSelect"') && !html.includes('id="limit"'));
         assert.ok(!html.includes('id="hideUnavailableModels"'));
         assert.ok(html.includes('id="connectionKind">'));
@@ -1849,14 +2180,17 @@ suite('connection panel', () => {
         await handlePanelMessage({ type: 'updateConnection', connectionId: 'a', value: input }, state.deps);
         await handlePanelMessage({ type: 'updateConnection', connectionId: 'a', value: { ...input, apiKey: null } }, state.deps);
         await handlePanelMessage({ type: 'updateConnection', connectionId: 'a', value: { ...input, apiKey: '  ' } }, state.deps);
+        await handlePanelMessage({ type: 'updateConnection', connectionId: 'a', value: {
+            ...input, settings: { creditLimit: 999, creditResetPeriod: 'weekly', creditIncludeByok: false },
+        } }, state.deps);
         assert.deepStrictEqual(actions, [
             ['add', input, 'fixture-new-key'], ['update', 'a', input, undefined],
-            ['update', 'a', input, null], ['update', 'a', input, undefined],
+            ['update', 'a', input, null], ['update', 'a', input, undefined], ['update', 'a', input, undefined],
         ]);
         for (const value of [{ ...input, apiKey: 123 }, { ...input, enabled: 'false' }]) {
             await handlePanelMessage({ type: 'updateConnection', connectionId: 'a', value }, state.deps);
         }
-        assert.strictEqual(actions.length, 4, 'malformed fields cannot partially save the connection');
+        assert.strictEqual(actions.length, 5, 'malformed fields cannot partially save the connection');
         assert.strictEqual(state.errors.length, 2);
         assert.deepStrictEqual(state.setKeys, [], 'no separate key write is dispatched');
     });

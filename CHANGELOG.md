@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+- Display queried OpenRouter key budgets grouped by Workspace, Member, and API key with a **Limiting** marker for the active server constraint, without combining amounts across connections. Explicitly uncapped keys show the OpenRouter account balance in Remaining mode; missing or contradictory budget metadata is shown as unknown.
+- Retire local spending-limit, reset-period, and BYOK estimate controls for direct OpenRouter connections while keeping saved values intact for dormant proxy records.
+- Show validated `/key` budget updates immediately while fetching the optional `/credits` account balance separately.
+- Keep saved-key identity visible for disabled connections, distinguish pending lookups and storage errors from missing keys, and preserve unsaved request JSON drafts and panel state cleanly across connection switches and failed selections.
+- Add a read-only **OpenRouter: Diagnose saved key** command that reports storage status and counts without exposing key content or connection identifiers.
+- Add a one-command development panel preview (`npm run preview`) with live rebuilds, fixture controls, and preserved drafts and scroll position.
+- Document VS Code's February 2027 Local harness removal timeline and Copilot harness BYOK behavior in the READMEs.
+
 ## 0.5.1
 
 - Keep connection edits, key changes, and spend totals consistent across VS Code windows. After

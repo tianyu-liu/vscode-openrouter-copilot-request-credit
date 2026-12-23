@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { t } from './i18n';
 import { clearStoredKey, readKey, storeKey } from './storage';
-import { assertConnectionCredential } from './connectionCredentials';
+import { assertConnectionCredential, CredentialReadError } from './connectionCredentials';
 import {
     ASSUMED_CONTEXT_TOKENS,
     buildContextCapSchema,
@@ -1581,7 +1581,12 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
             return this.key;
         }
         const generation = this.cacheGeneration;
-        const stored = this.runtime.readKey ? await this.runtime.readKey() : await readKey(this.secrets);
+        let stored: string | undefined;
+        try {
+            stored = this.runtime.readKey ? await this.runtime.readKey() : await readKey(this.secrets);
+        } catch {
+            throw new CredentialReadError();
+        }
         if (!this.discoveryCurrent(generation)) return undefined;
         assertConnectionCredential(this.runtime.kind, stored);
         if (stored) {
@@ -2182,13 +2187,13 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
         });
     }
 
-    async getPresets(): Promise<PresetSummary[] | undefined> {
+    async getPresets(verifiedKey?: string): Promise<PresetSummary[] | undefined> {
         if (!this.isDirectOpenRouter || !this.discoveryCurrent(this.cacheGeneration)) { return []; }
         if (this.presetsComplete) {
             return this.cachedPresets;
         }
         const generation = this.cacheGeneration;
-        const key = await this.getKey(true);
+        const key = verifiedKey ?? await this.getKey(true);
         if (!this.discoveryCurrent(generation)) return undefined;
         if (!key) return [];
         try {
@@ -2274,14 +2279,14 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
         }
     }
 
-    async getPresetConfig(slug: string): Promise<Record<string, unknown> | undefined> {
+    async getPresetConfig(slug: string, verifiedKey?: string): Promise<Record<string, unknown> | undefined> {
         if (!this.isDirectOpenRouter || !this.discoveryCurrent(this.cacheGeneration)) { return undefined; }
         const cached = this.presetConfigs.get(slug);
         if (cached) {
             return cached;
         }
         const generation = this.cacheGeneration;
-        const key = await this.getKey(true);
+        const key = verifiedKey ?? await this.getKey(true);
         if (!key || !this.discoveryCurrent(generation)) {
             return undefined;
         }

@@ -24,19 +24,112 @@ export interface KeyInfo {
     byok_usage_monthly?: number | null;
     /** Whether the key's own credit limit already includes BYOK usage. */
     include_byok_in_limit?: boolean;
+    /** New API metadata is validated at the boundary before it drives any display. */
+    budgets?: unknown;
+    effective_budget?: unknown;
 }
 
-/** Reset cadence for the manual guardrail, or "never" for a one-time cap. */
+export interface KeyBudget {
+    scope: keyof typeof BUDGET_SCOPES;
+    guardrail_id: string | null;
+    budget_id: string | null;
+    limit_usd: number;
+    spend_usd: number;
+    remaining_usd: number;
+    reset_interval: "daily" | "weekly" | "monthly" | null;
+    resets_at: string | null;
+    include_byok: boolean;
+}
+
+export interface BudgetState {
+    kind: "native" | "uncapped" | "legacy" | "unknown";
+    budgets: KeyBudget[];
+    effective?: KeyBudget;
+    complete: boolean;
+}
+
+const BUDGET_SCOPES = {
+    workspace: { level: "Workspace", label: "Workspace budget" },
+    member: { level: "Member", label: "Member guardrail" },
+    workspace_default_member: { level: "Member", label: "Workspace member default guardrail" },
+    api_key: { level: "API key", label: "Key guardrail" },
+    workspace_default_key: { level: "API key", label: "Workspace key default guardrail" },
+    key_limit: { level: "API key", label: "Key limit" },
+} as const;
+
+const budgetScopeOrder = Object.keys(BUDGET_SCOPES);
+
+function finiteNumber(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value);
+}
+
+function validTimestamp(value: unknown): value is string {
+    if (typeof value !== "string") return false;
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/.exec(value);
+    if (!match || !Number.isFinite(Date.parse(value))) return false;
+    const [, year, month, day, hour, minute, second] = match.map(Number);
+    return month >= 1 && month <= 12 && day >= 1
+        && day <= new Date(Date.UTC(year, month, 0)).getUTCDate()
+        && hour <= 23 && minute <= 59 && second <= 59;
+}
+
+function parseBudget(value: unknown): KeyBudget | undefined {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const b = value as Record<string, unknown>;
+    if (typeof b.scope !== "string" || !Object.hasOwn(BUDGET_SCOPES, b.scope)
+        || !(b.guardrail_id === null || typeof b.guardrail_id === "string")
+        || !(b.budget_id === null || typeof b.budget_id === "string")
+        || !finiteNumber(b.limit_usd) || b.limit_usd < 0
+        || !finiteNumber(b.spend_usd) || b.spend_usd < 0
+        || !finiteNumber(b.remaining_usd)
+        || !(b.reset_interval === null || b.reset_interval === "daily"
+            || b.reset_interval === "weekly" || b.reset_interval === "monthly")
+        || !(b.resets_at === null || validTimestamp(b.resets_at))
+        || typeof b.include_byok !== "boolean") return undefined;
+    return {
+        scope: b.scope as KeyBudget["scope"], guardrail_id: b.guardrail_id, budget_id: b.budget_id,
+        limit_usd: b.limit_usd, spend_usd: b.spend_usd, remaining_usd: b.remaining_usd,
+        reset_interval: b.reset_interval, resets_at: b.resets_at, include_byok: b.include_byok,
+    };
+}
+
+/** Only the server chooses the effective constraint; budgets are never added or re-ranked. */
+export function getBudgetState(info: KeyInfo): BudgetState {
+    const hasBudgets = Object.hasOwn(info, "budgets");
+    const hasEffective = Object.hasOwn(info, "effective_budget");
+    if (!hasBudgets && !hasEffective) {
+        return { kind: Number.isFinite(toNum(info.limit)) && toNum(info.limit) >= 0 ? "legacy" : "unknown",
+            budgets: [], complete: false };
+    }
+    const raw = Array.isArray(info.budgets) ? info.budgets : undefined;
+    const budgets = raw?.map(parseBudget).filter((b): b is KeyBudget => b !== undefined) ?? [];
+    const effective = parseBudget(info.effective_budget);
+    if (effective) {
+        const identities = new Set(budgets.map(b => JSON.stringify([b.scope, b.guardrail_id, b.budget_id])));
+        const match = budgets.find(b => JSON.stringify(b) === JSON.stringify(effective));
+        const complete = !!raw && raw.length === budgets.length && identities.size === budgets.length && !!match;
+        return { kind: "native", budgets, effective: match ?? effective, complete };
+    }
+    if (raw?.length === 0 && info.effective_budget === null && info.limit === null
+        && info.limit_remaining == null && info.limit_reset == null) {
+        return { kind: "uncapped", budgets: [], complete: true };
+    }
+    return { kind: "unknown", budgets, complete: false };
+}
+
+/** Server reset cadence, or "never" for a lifetime limit. */
 export type ResetPeriod = "daily" | "weekly" | "monthly" | "never";
 
-/**
- * Account-wide credit balance from OpenRouter's `/api/v1/credits` endpoint
- * (total credits purchased vs used). Unlike `/api/v1/key`, a regular key can
- * read this, so it backs the "no per-key cap" (unlimited) view.
- */
+/** Account-wide totals from OpenRouter's `/api/v1/credits` endpoint. */
 export interface AccountCredits {
     total_credits: number;
     total_usage: number;
+}
+
+export function accountCreditTotals(credits: AccountCredits | undefined): { balance: number; total: number } | undefined {
+    if (!finiteNumber(credits?.total_credits) || !finiteNumber(credits.total_usage)) return undefined;
+    const balance = credits.total_credits - credits.total_usage;
+    return Number.isFinite(balance) ? { balance, total: credits.total_credits } : undefined;
 }
 
 /** "Daily"/"Weekly"/"Monthly"/"All-time" label for a reset period. */
@@ -112,6 +205,7 @@ export function formatUsd(n: number): string {
     const v = toNum(n);
     if (!Number.isFinite(v)) return t("n/a");
     if (Math.abs(v) >= HUGE_AMOUNT) return hugeAmountText(v, true);
+    if (v !== 0 && Math.abs(v) < 0.005) return v < 0 ? "-<$0.01" : "<$0.01";
     return `$${v.toFixed(2)}`;
 }
 
@@ -145,8 +239,7 @@ export function roundSignificant(n: number, digits = 15): number {
 /**
  * Render a USD amount with enough decimals that a non-zero value never displays
  * as "$0.00". Per-turn OpenRouter costs are routinely micro-dollars (a `$1.3e-5`
- * BYOK turn is normal), which `formatUsd`'s `toFixed(2)` would round to a
- * useless "$0.00". Precision scales with magnitude; below 1e-6 it switches to
+ * BYOK turn is normal). Precision scales with magnitude and below 1e-6 it switches to
  * exponential notation. Zero (and negatives) render "$0".
  */
 export function formatUsdPrecise(n: number): string {
@@ -179,11 +272,8 @@ export function nextUtcMidnight(now: Date = new Date()): Date {
     );
 }
 
-export function formatReset(date: Date | string, withSeconds = false): string {
+export function formatLocalDateTime(date: Date | string, withSeconds = false): string {
     const d = typeof date === "string" ? new Date(date) : date;
-    // ISO-style date first (YYYY/MM/DD) then 24-hour time to the minute (hh:mm)
-    // or second (hh:mm:ss), followed by the local timezone abbreviation
-    // (e.g. "CST", "UTC").
     const two = (n: number) => String(n).padStart(2, "0");
     const y = d.getFullYear();
     const m = two(d.getMonth() + 1);
@@ -191,12 +281,17 @@ export function formatReset(date: Date | string, withSeconds = false): string {
     const h = two(d.getHours());
     const min = two(d.getMinutes());
     const sec = two(d.getSeconds());
+    return `${y}/${m}/${day} ${h}:${min}${withSeconds ? `:${sec}` : ""}`;
+}
+
+export function formatReset(date: Date | string): string {
+    const d = typeof date === "string" ? new Date(date) : date;
     const tz = d.toLocaleTimeString("en-US", {
         hour: "2-digit",
         minute: "2-digit",
         timeZoneName: "short",
     }).split(" ").pop() ?? "";
-    return `${y}/${m}/${day} ${h}:${min}${withSeconds ? `:${sec}` : ""} ${tz}`;
+    return `${formatLocalDateTime(d)} ${tz}`;
 }
 
 // A Copilot chat session's store (chatSessions/<sessionId>.jsonl) records the
@@ -284,8 +379,7 @@ export function usedDaily(info: KeyInfo, includeByok: boolean): number {
     return sumUsage(info.usage_daily, info.byok_usage_daily, includeByok);
 }
 
-/** Trailing 7-day spend (usage_weekly + optional BYOK). OpenRouter publishes a
- *  rolling window, not a calendar week, so there is no fixed reset boundary. */
+/** Calendar-week spend (UTC Monday through Sunday), plus optional BYOK. */
 export function usedWeekly(info: KeyInfo, includeByok: boolean): number {
     return sumUsage(info.usage_weekly, info.byok_usage_weekly, includeByok);
 }
@@ -295,43 +389,22 @@ export function usedMonthly(info: KeyInfo, includeByok: boolean): number {
     return sumUsage(info.usage_monthly, info.byok_usage_monthly, includeByok);
 }
 
-function isManualKey(info: KeyInfo): boolean {
-    return info.limit === null || info.limit === undefined;
+/** Only the key's own flag controls whether displayed usage includes BYOK. */
+export function effectiveIncludeByok(info: KeyInfo, legacyPreference?: boolean): boolean;
+export function effectiveIncludeByok(info: KeyInfo): boolean {
+    return info.include_byok_in_limit === true;
 }
 
-/**
- * Whether BYOK usage should count toward the displayed usage figures.
- * In manual mode (key has no per-key credit limit) this is the user's
- * `includeByok` config; in auto mode (key has its own limit) it's the key's
- * authoritative `include_byok_in_limit` flag.
- */
-export function effectiveIncludeByok(info: KeyInfo, includeByok: boolean): boolean {
-    return isManualKey(info) ? includeByok : (info.include_byok_in_limit !== false);
-}
-
-/**
- * Total spend for the guardrail period (usage + optional BYOK).
- * Uses the matching usage field for the configured reset period; "never" uses
- * the all-time totals.
- */
 function usedThisPeriod(info: KeyInfo, p: ResetPeriod, includeByok: boolean): number {
     switch (p) {
-        case "weekly":
-            return usedWeekly(info, includeByok);
-        case "monthly":
-            return usedMonthly(info, includeByok);
-        case "never":
-            return sumUsage(info.usage, info.byok_usage, includeByok);
-        default:
-            return usedDaily(info, includeByok);
+        case "weekly": return usedWeekly(info, includeByok);
+        case "monthly": return usedMonthly(info, includeByok);
+        case "never": return sumUsage(info.usage, info.byok_usage, includeByok);
+        default: return usedDaily(info, includeByok);
     }
 }
 
-/**
- * Boundary Date for a configured reset period (next midnight / month start).
- * The weekly cadence has no boundary in the data model (usage_weekly is a
- * trailing 7-day window), so its calendar Monday is not used by display code.
- */
+/** Calendar reset boundaries for legacy own-key metadata only. */
 export function resetBoundary(p: ResetPeriod, now: Date = new Date()): Date {
     if (p === "never") return new Date(Number.NaN);
     if (p === "weekly") return nextUtcMonday(now);
@@ -339,332 +412,232 @@ export function resetBoundary(p: ResetPeriod, now: Date = new Date()): Date {
     return nextUtcMidnight(now);
 }
 
-/**
- * Map OpenRouter's `limit_reset` value (a reset TYPE string: "daily",
- * "weekly", "monthly", "never", or null) to a recurring reset cadence, or
- * "never" when the limit does not refresh.
- */
-function limitResetPeriod(limit_reset: string | null | undefined): ResetPeriod {
-    return limit_reset === "daily" || limit_reset === "weekly" || limit_reset === "monthly"
-        ? limit_reset
-        : "never";
+function limitResetPeriod(reset: string | null | undefined): ResetPeriod {
+    return reset === "daily" || reset === "weekly" || reset === "monthly" ? reset : "never";
 }
 
-/**
- * Given OpenRouter's `limit_reset` value, return a human-friendly label for
- * when the limit refreshes. Daily/monthly surface the exact next UTC boundary;
- * weekly is a rolling window with no fixed reset; a "never"/null type reports
- * no reset instead.
- */
-export function describeReset(limit_reset: string | null | undefined): string {
-    const period = limitResetPeriod(limit_reset);
-    if (period === "never") return t("No reset");
-    if (period === "weekly") return t("Rolling 7-day window (Weekly)");
-    return `${formatReset(resetBoundary(period))} (${resetPeriodLabel(period)})`;
+export function describeReset(reset: string | null | undefined): string {
+    const period = limitResetPeriod(reset);
+    return period === "never" ? t("No reset")
+        : `${formatReset(resetBoundary(period))} (${resetPeriodLabel(period)})`;
 }
 
-/** A single usage row: label plus OpenRouter-only, BYOK-only, and combined values. */
 export interface DetailRow {
     label: string;
-    /** OpenRouter-only value (usage fields), e.g. "$1.00" or "n/a". */
     orValue: string;
-    /** BYOK-only value (byok_usage_* fields), e.g. "$0.50" or "n/a". */
     byokValue: string;
-    /** Combined OR + BYOK value, e.g. "$1.50" (BYOK missing counts as 0). */
     sumValue: string;
 }
 
-/** Which usage-table cell corresponds to the guardrail's remaining figure. */
 export interface DetailHighlight {
-    /** Index into `Detail.rows` (0 = Daily, 1 = Weekly, 2 = Monthly, 3 = All-time). */
     row: number;
-    /** Value column to highlight: OpenRouter-only or the combined sum. */
     col: "or" | "sum";
 }
 
-/** Render-ready detail data for the click-to-open panel. */
+export interface DetailBudget {
+    scopeId: KeyBudget["scope"];
+    level: (typeof BUDGET_SCOPES)[KeyBudget["scope"]]["level"];
+    scope: string;
+    period: string;
+    limit: string;
+    spend: string;
+    remaining: string;
+    resetDate: string;
+    byok: string;
+    effective: boolean;
+    shared: boolean;
+}
+
 export interface Detail {
     rows: DetailRow[];
-    /** Remaining credit string (guardrail remaining or key limit_remaining). */
     remaining: string;
-    /** Free-tier status: "yes"/"no"/"n/a". */
     freeTier: string;
     background: "default" | "error";
-    /** Effective limit value, e.g. "$10.00". */
     limitValue: string;
-    /** The same limit as a number (null when unformattable), for numeric inputs. */
     limitNum: number | null;
-    /** Reset cadence (daily/weekly/monthly/never), shown next to the limit. */
     resetPeriod: string;
-    /** Exact next reset date/time, or a rolling-window/no-reset note. */
     resetDate: string;
-    /** Derivation mode shared with the status bar: unlimited/manual/auto. */
     mode: ViewMode;
-    /** Longer, self-explanatory mode line shown in the panel. */
     modeText: string;
-    /**
-     * Which usage-table cell corresponds to the displayed remaining figure
-     * (the period row for the effective reset cadence, using the sum column
-     * when BYOK counts). Null when there is no periodic reset to tie it to.
-     */
     highlight: DetailHighlight | null;
+    budgets: DetailBudget[];
+    budgetsComplete: boolean;
 }
 
-/** Usage-table row index for each reset cadence (0 = Daily … 3 = All-time). */
-const HIGHLIGHT_ROW: Record<ResetPeriod, number> = {
-    daily: 0,
-    weekly: 1,
-    monthly: 2,
-    never: 3,
-};
+export type ViewMode = BudgetState["kind"];
 
-/**
- * Cell to highlight for a reset cadence and BYOK inclusion. A "never" reset
- * (no periodic refresh) ties the remaining figure to the all-time row.
- */
-function highlightCell(resetPeriod: ResetPeriod, includeByok: boolean): DetailHighlight {
-    return { row: HIGHLIGHT_ROW[resetPeriod], col: includeByok ? "sum" : "or" };
-}
-
-/** How the remaining figure is derived; shared by the status bar and panel. */
-export type ViewMode = "unlimited" | "manual" | "auto";
-
-/** Short (status tooltip, italic) and long (panel, explained) mode labels. */
-const MODE_TEXT: Record<ViewMode, { short: string; long: string }> = {
-    unlimited: {
-        short: "No limit",
-        long: "Showing the OpenRouter account balance.",
+const MODE_TEXT: Record<ViewMode, { short: string; long?: string }> = {
+    native: {
+        short: "OpenRouter budget",
     },
-    manual: {
-        short: "Local-set limit",
-        long: "This spending limit is set locally.",
+    uncapped: {
+        short: "No applicable budgets",
+        long: "OpenRouter reports no applicable budgets for this key.",
     },
-    auto: {
-        short: "Key limit",
-        long: "OpenRouter enforces this key’s spending limit.",
+    legacy: {
+        short: "Key limit reported. Other budgets unknown.",
+        long: "OpenRouter reported this key’s limit. Other budgets may apply.",
+    },
+    unknown: {
+        short: "Budget unknown",
+        long: "OpenRouter did not provide enough information to determine this key’s budgets.",
     },
 };
 
-/**
- * The numeric state shared by `buildStatus` and `buildDetail`: mode, remaining
- * figure, guardrail-period spend, effective reset cadence, BYOK inclusion,
- * limit denominator, exhausted flag, reset date and usage-table highlight.
- * Rendering (tooltip text, rows, labels) stays in the two builders.
- */
 export interface CoreView {
     mode: ViewMode;
-    /** Remaining figure; NaN when unknown (renders "n/a", never $0.00). */
     remainingNum: number;
-    /** Guardrail-period spend (manual mode only; NaN otherwise). */
+    /** Server-counted budget spend, distinct from this key's usage. */
     used: number;
-    /** Effective cadence: manual → config resetPeriod; auto → limit_reset. */
     effectivePeriod: ResetPeriod;
-    /** Effective BYOK inclusion for the remaining math. */
     includeByok: boolean;
-    /** Denominator figure (limit / key limit / total credits); NaN when unknown. */
     limitNum: number;
-    /** Exhausted (remaining <= 0); always false in unlimited mode. */
     exhausted: boolean;
-    /** "No reset" or the formatted next reset boundary. */
     resetDate: string;
-    /** Usage-table cell tied to the remaining figure (null when unlimited). */
     highlight: DetailHighlight | null;
 }
 
-/**
- * Derive the numeric view state once, so the status bar and the panel can
- * never disagree about the remaining figure, reset cadence, or error state.
- * - unlimited (manual mode + limit <= 0): account credits balance, no cap.
- * - manual: limit − period usage, clamped to [0, limit].
- * - auto: the key's own limit_remaining (missing → NaN → "n/a").
- */
+function nativeReset(budget: KeyBudget, formatDate: (date: Date | string) => string): string {
+    if (budget.reset_interval === null) return t("No reset");
+    return budget.resets_at === null ? t("Reset time unavailable") : formatDate(budget.resets_at);
+}
+
 export function coreView(
     info: KeyInfo,
-    limit: number,
-    resetPeriod: ResetPeriod = "daily",
-    includeByok = true,
-    accountCredits?: AccountCredits
+    accountCredits?: AccountCredits,
+    formatDate: (date: Date | string) => string = formatReset
 ): CoreView {
-    const isManual = isManualKey(info);
-    const includeByokEffective = effectiveIncludeByok(info, includeByok);
-    // A non-positive limit in manual mode disables the guardrail: the remaining
-    // figure is the account-wide credits balance instead of a per-period limit.
-    const unlimited = isManual && limit <= 0;
-
-    // In manual mode the guardrail period is the user's configured reset; in
-    // auto mode it's the key's own limit_reset type ("never" -> no reset).
-    const effectivePeriod: ResetPeriod = isManual
-        ? resetPeriod
-        : limitResetPeriod(info.limit_reset);
-    const highlight = unlimited ? null : highlightCell(effectivePeriod, includeByokEffective);
-    const resetDate =
-        unlimited || effectivePeriod === "never"
-            ? t("No reset")
-            : effectivePeriod === "weekly"
-                ? t("Rolling 7-day window")
-                : formatReset(resetBoundary(effectivePeriod));
-
-    let mode: ViewMode;
-    let remainingNum: number;
-    let used: number;
-    let limitNum: number;
-
-    if (unlimited) {
-        mode = "unlimited";
-        const credits = toNum(accountCredits?.total_credits);
-        const creditUsage = toNum(accountCredits?.total_usage);
-        remainingNum = Math.max(credits - creditUsage, 0);
-        used = Number.NaN;
-        limitNum = credits;
-    } else if (isManual) {
-        mode = "manual";
-        used = usedThisPeriod(info, resetPeriod, includeByokEffective);
-        // Clamp to [0, limit]: negative (malformed) usage must not inflate the
-        // remaining figure above the limit itself.
-        remainingNum = Math.min(limit, Math.max(limit - used, 0));
-        limitNum = limit;
-    } else {
-        mode = "auto";
-        used = Number.NaN;
-        remainingNum =
-            info.limit_remaining != null
-                ? Math.max(toNum(info.limit_remaining), 0)
-                : Number.NaN;
+    const state = getBudgetState(info);
+    const budget = state.effective;
+    let remainingNum = Number.NaN;
+    let limitNum = Number.NaN;
+    let resetDate = t("Unknown");
+    let effectivePeriod: ResetPeriod = "never";
+    if (state.kind === "native" && budget) {
+        remainingNum = budget.remaining_usd;
+        limitNum = budget.limit_usd;
+        effectivePeriod = budget.reset_interval ?? "never";
+        resetDate = nativeReset(budget, formatDate);
+    } else if (state.kind === "legacy") {
+        remainingNum = toNum(info.limit_remaining);
         limitNum = toNum(info.limit);
+        effectivePeriod = limitResetPeriod(info.limit_reset);
+        resetDate = effectivePeriod === "never" ? t("No reset") : formatDate(resetBoundary(effectivePeriod));
+    } else if (state.kind === "uncapped") {
+        const credits = accountCreditTotals(accountCredits);
+        if (credits) {
+            remainingNum = credits.balance;
+            limitNum = credits.total;
+        }
+        resetDate = t("No reset");
     }
-
     return {
-        mode,
-        remainingNum,
-        used,
-        effectivePeriod,
-        includeByok: includeByokEffective,
-        limitNum,
-        exhausted:
-            mode !== "unlimited" && Number.isFinite(remainingNum) && remainingNum <= 0,
-        resetDate,
-        highlight,
+        mode: state.kind, remainingNum, used: budget?.spend_usd ?? Number.NaN,
+        effectivePeriod, includeByok: effectiveIncludeByok(info), limitNum,
+        exhausted: Number.isFinite(remainingNum) && remainingNum <= 0,
+        resetDate, highlight: null,
     };
 }
 
-/**
- * Build the detail rows shown in the webview panel. Unlike the compact status
- * bar tooltip, this surfaces the exact next reset time via describeReset() and
- * includes the fuller usage breakdown.
- */
-export function buildDetail(
-    info: KeyInfo,
-    limit: number,
-    resetPeriod: ResetPeriod = "daily",
-    includeByok = true,
-    accountCredits?: AccountCredits
-): Detail {
-    const view = coreView(info, limit, resetPeriod, includeByok, accountCredits);
+function sharedBudget(budget: KeyBudget): boolean {
+    return budget.scope === "member" || budget.scope === "workspace_default_member" || budget.scope === "workspace";
+}
 
-    // Two-column usage table: OpenRouter-only vs BYOK, side by side, plus a
-    // combined total. Missing BYOK values count as 0 in the sum; when BOTH
-    // figures are missing the sum renders "n/a" rather than a misleading $0.00.
+function detailBudgets(state: BudgetState, formatDate: (date: Date | string) => string): DetailBudget[] {
+    const source = [...state.budgets];
+    if (state.effective && !source.includes(state.effective)) {
+        source.push(state.effective);
+    }
+    source.sort((a, b) => budgetScopeOrder.indexOf(a.scope) - budgetScopeOrder.indexOf(b.scope));
+    const effectiveIndex = state.effective ? source.indexOf(state.effective) : -1;
+    return source.map((b, index) => ({
+        scopeId: b.scope,
+        level: BUDGET_SCOPES[b.scope].level,
+        scope: t(BUDGET_SCOPES[b.scope].label),
+        period: resetPeriodLabel(b.reset_interval ?? "never"),
+        limit: formatUsd(b.limit_usd), spend: formatUsd(b.spend_usd), remaining: formatUsd(b.remaining_usd),
+        resetDate: nativeReset(b, formatDate), byok: b.include_byok ? t("Included") : t("Excluded"),
+        effective: index === effectiveIndex,
+        shared: sharedBudget(b),
+    }));
+}
+
+export type StatusBarBudgetDisplay = 'remaining' | 'usage';
+
+// Older callers place three local settings before the server data.
+type BudgetArguments = [credits?: AccountCredits, display?: StatusBarBudgetDisplay]
+    | [limit: number, period?: ResetPeriod, byok?: boolean, credits?: AccountCredits, display?: StatusBarBudgetDisplay];
+
+function serverOptions(args: BudgetArguments) {
+    return typeof args[0] === "number" ? { credits: args[3], display: args[4] }
+        : { credits: args[0], display: args[1] };
+}
+
+export function buildDetail(info: KeyInfo, ...args: BudgetArguments): Detail {
+    const view = coreView(info, serverOptions(args).credits, formatLocalDateTime);
+    const state = getBudgetState(info);
     const row = (label: string, or: number | null | undefined, byok: number | null | undefined): DetailRow => {
-        const o = toNum(or);
-        const b = toNum(byok);
-        return {
-            label,
-            orValue: formatUsdOrNa(or),
-            byokValue: formatUsdOrNa(byok),
-            sumValue:
-                !Number.isFinite(o) && !Number.isFinite(b)
-                    ? t("n/a")
-                    : formatUsdOrNa(sumUsage(Number.isFinite(o) ? o : 0, b, true)),
-        };
+        return { label, orValue: formatUsdOrNa(or), byokValue: formatUsdOrNa(byok),
+            sumValue: formatUsd(sumUsage(or, byok, true)) };
     };
-    const rows: DetailRow[] = [
+    const rows = [
         row(t("Daily"), info.usage_daily, info.byok_usage_daily),
         row(t("Weekly"), info.usage_weekly, info.byok_usage_weekly),
         row(t("Monthly"), info.usage_monthly, info.byok_usage_monthly),
         row(t("All-time"), info.usage, info.byok_usage),
     ];
-
-    const freeTierStr = info.is_free_tier == null ? t("n/a") : info.is_free_tier ? t("yes") : t("no");
-    const limitValue =
-        view.mode === "unlimited" && !accountCredits
-            ? t("No cap")
-            : formatUsd(view.limitNum);
-
+    const explanation = MODE_TEXT[view.mode].long;
     return {
-        rows,
-        remaining: formatUsdOrNa(view.remainingNum),
-        freeTier: freeTierStr,
+        rows, remaining: formatUsd(view.remainingNum),
+        freeTier: info.is_free_tier == null ? t("n/a") : info.is_free_tier ? t("yes") : t("no"),
         background: view.exhausted ? "error" : "default",
-        limitValue,
+        limitValue: view.mode === "uncapped" ? t("No limit") : formatUsd(view.limitNum),
         limitNum: Number.isFinite(view.limitNum) ? view.limitNum : null,
-        resetPeriod: view.effectivePeriod,
-        resetDate: view.resetDate,
-        mode: view.mode,
-        modeText: t(MODE_TEXT[view.mode].long),
-        highlight: view.highlight,
+        resetPeriod: view.effectivePeriod, resetDate: view.resetDate, mode: view.mode,
+        modeText: explanation ? t(explanation) : "", highlight: view.highlight,
+        budgets: detailBudgets(state, formatLocalDateTime), budgetsComplete: state.complete,
     };
 }
 
-/**
- * Render the status bar text, tooltip and background from the shared numeric
- * view. The derivation itself lives in `coreView`, so this only formats.
- * All three modes share one tooltip layout:
- *
- *     **OpenRouter key credits**   (bold)
- *     *<mode>*                     (italic, short)
- *     <period> limit: $<limit>
- *     <period> usage: $<usage>
- *     <period> remaining: $<remaining>
- *     Resets: <reset date>
- */
-export type StatusBarBudgetDisplay = 'remaining' | 'usage';
-
-export function buildStatus(
-    info: KeyInfo,
-    limit: number,
-    resetPeriod: ResetPeriod = "daily",
-    includeByok = true,
-    accountCredits?: AccountCredits,
-    display?: StatusBarBudgetDisplay
-): StatusView {
-    const view = coreView(info, limit, resetPeriod, includeByok, accountCredits);
-    const periodLabel = view.mode === "unlimited" ? t("All-time") : resetPeriodLabel(view.effectivePeriod);
-    const usage =
-        view.mode === "manual"
-            ? view.used
-            : view.mode === "auto"
-                ? usedThisPeriod(info, view.effectivePeriod, view.includeByok)
-                : toNum(accountCredits?.total_usage);
-    const keyUsage = view.mode === 'unlimited' ? usedThisPeriod(info, 'never', view.includeByok) : usage;
-    const resetLine =
-        view.mode === "manual"
-            ? view.resetDate
-            : view.mode === "auto"
-                ? describeReset(info.limit_reset)
-                : t("No reset");
-
-    const balance =
-        view.mode === "unlimited"
-            ? formatUsdOrNa(view.remainingNum)
-            : view.mode === "manual"
-                ? `${view.exhausted ? "$(error) " : ""}${formatUsd(view.remainingNum)}/${formatCompact(view.limitNum)}`
-                : `${formatUsdOrNa(view.remainingNum)}/${formatCompact(view.limitNum)}`;
-
+export function buildStatus(info: KeyInfo, ...args: BudgetArguments): StatusView {
+    const { credits, display } = serverOptions(args);
+    const view = coreView(info, credits);
+    const state = getBudgetState(info);
+    const period = resetPeriodLabel(view.effectivePeriod);
+    const keyUsage = usedThisPeriod(info, view.effectivePeriod, view.includeByok);
+    const lines = [
+        ...(display ? [] : [t("**OpenRouter key credits**")]),
+        `*${t(MODE_TEXT[view.mode].short)}*`,
+        t("This key’s {0} usage: {1}", period.toLowerCase(), formatUsd(keyUsage)),
+        t("BYOK in this usage figure ({0})", view.includeByok ? t("Included") : t("Excluded")),
+    ];
+    if (state.kind === "native" && state.effective) {
+        lines.push(t("Effective budget: {0}", t(BUDGET_SCOPES[state.effective.scope].label)),
+            t("Budget remaining: {0}", formatUsd(view.remainingNum)),
+            t("Resets: {0}", view.resetDate),
+            t("Counted budget spend can include other keys or members; it is separate from this key’s usage."));
+        if (!state.complete) lines.push(t("Applicable budget list incomplete; showing the reported effective budget."));
+    } else if (state.kind === "legacy") {
+        lines.push(t("{0} limit: {1}", period, formatUsd(view.limitNum)),
+            t("{0} remaining: {1}", period, formatUsd(view.remainingNum)),
+            t("Resets: {0}", describeReset(info.limit_reset)));
+    } else if (state.kind === "uncapped") {
+        lines.push(t("Account credit balance: {0}", formatUsd(view.remainingNum)),
+            t("Account balance is not a per-key allowance."), t("Resets: No reset"));
+    } else {
+        lines.push(t("Budget information and remaining amounts are unavailable."));
+    }
+    for (const b of detailBudgets(state, formatReset)) {
+        lines.push(t("{0}{1}{2}: {3} limit; {4} counted spend; {5} remaining; {6}; resets: {7}; BYOK: {8}",
+            b.scope, b.shared ? t(" (shared)") : "", b.effective ? t(" (effective)") : "",
+            b.limit, b.spend, b.remaining, b.period, b.resetDate, b.byok));
+    }
+    if (info.is_free_tier) lines.push(t("Free tier: yes"));
+    const balance = state.kind === "native" || state.kind === "legacy"
+        ? `${formatUsd(view.remainingNum)}/${formatCompact(view.limitNum)}` : formatUsd(view.remainingNum);
     return {
-        text: display === 'usage' ? formatUsdOrNa(keyUsage)
-            : display === 'remaining' ? formatUsdOrNa(view.remainingNum) : balance,
-        tooltip: [
-            ...(display ? [] : [t("**OpenRouter key credits**")]),
-            `*${t(MODE_TEXT[view.mode].short)}*`,
-            t("{0} limit: {1}", periodLabel, formatUsd(view.limitNum)),
-            t("{0} usage: {1}", periodLabel, formatUsd(usage)),
-            t("{0} remaining: {1}", periodLabel, formatUsdOrNa(view.remainingNum)),
-            ...(display && view.mode === 'unlimited' ? [t('This key’s all-time usage: {0}', formatUsdOrNa(keyUsage))] : []),
-            t("Resets: {0}", resetLine),
-            ...(view.mode === "auto" && info.is_free_tier ? [t("Free tier: yes")] : []),
-            // Hard breaks (two trailing spaces) — the status-bar hover markdown
-            // renderer collapses soft newlines, so a bare "\n" would join lines.
-        ].join("  \n"),
-        background: view.exhausted ? "error" : "default",
+        text: display === "usage" ? formatUsd(keyUsage)
+            : display === "remaining" ? formatUsd(view.remainingNum) : balance,
+        tooltip: lines.join("  \n"), background: view.exhausted ? "error" : "default",
     };
 }

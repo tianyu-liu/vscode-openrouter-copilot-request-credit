@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import { KEY_SECRET } from './storage';
-import { assertConnectionCredential } from './connectionCredentials';
+import { assertConnectionCredential, CredentialReadError } from './connectionCredentials';
 import { ProfileStorage } from './profileStorage';
 
 export type ConnectionKind = 'openrouter' | 'gateway' | 'openai-compatible';
@@ -174,7 +174,7 @@ export class ConnectionRegistry implements vscode.Disposable {
     readonly onDidChange = this.changed.event;
 
     constructor(private readonly state: vscode.Memento, private readonly secrets: vscode.SecretStorage,
-        directory?: string, coordinationDirectory?: string) {
+        directory?: string, coordinationDirectory?: string, private readonly secretTimeoutMs = 10000) {
         if (directory !== undefined) this.profile = new ProfileStorage(directory, coordinationDirectory);
     }
 
@@ -227,10 +227,13 @@ export class ConnectionRegistry implements vscode.Disposable {
             const result = await Promise.race([
                 this.secrets.get(key),
                 new Promise<never>((_, reject) => {
-                    timer = setTimeout(() => reject(new Error('Credential storage read timed out.')), 10000);
+                    timer = setTimeout(reject, this.secretTimeoutMs);
                 }),
             ]);
             return result === '' ? undefined : result;
+        } catch {
+            // Backend exceptions can contain private keychain details.
+            throw new CredentialReadError();
         } finally {
             if (timer) clearTimeout(timer);
         }
@@ -449,6 +452,62 @@ export class ConnectionRegistry implements vscode.Disposable {
             const slot = this.require(id).credentials[id];
             return slot ? this.strictSecret(slot) : undefined;
         });
+    }
+
+    hasCredentialReference(id: string): boolean {
+        return !!this.require(id).credentials[id];
+    }
+
+    async inspectCredentialStorage(id?: string, timeoutMs = 10000): Promise<{
+        connectionCount: number;
+        selectedConnectionPresent: boolean;
+        hasCredentialReference: boolean;
+        referencedRead: 'not-attempted' | 'present' | 'missing' | 'error' | 'timeout';
+        enumeration: 'available' | 'unsupported' | 'error' | 'timeout';
+        legacyAliasPresent: { current: boolean; old: boolean } | null;
+        storedConnectionSlotCount: number | null;
+    }> {
+        if (this.disposed) throw new Error('Connection registry is disposed.');
+        if (!this.ready || !this.data) throw new Error('Connection registry is not initialized.');
+        const snapshot = this.profile ? this.profile.get<RegistryData>(REGISTRY_KEY) : this.data;
+        if (!snapshot) throw new Error('Connection registry is not initialized.');
+        const data = clone(snapshot);
+        const selectedConnectionPresent = id !== undefined && data.connections.some(item => item.id === id);
+        const slot = selectedConnectionPresent ? data.credentials[id!] : undefined;
+        const bounded = async <T>(operation: () => Promise<T>): Promise<T | 'error' | 'timeout'> => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                return await Promise.race([
+                    Promise.resolve().then(operation).catch(() => 'error' as const),
+                    new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs); }),
+                ]);
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        };
+        const read = slot ? bounded(async () => {
+            const value = await this.secrets.get(slot);
+            return value ? 'present' as const : 'missing' as const;
+        }) : Promise.resolve('not-attempted' as const);
+        const enumerate = bounded(async () => {
+            if (typeof this.secrets.keys !== 'function') return { status: 'unsupported' as const };
+            const keys = await this.secrets.keys();
+            return {
+                status: 'available' as const,
+                aliases: { current: keys.includes(KEY_SECRET), old: keys.includes(LEGACY_SECRET) },
+                count: keys.filter(key => /^connection\.[a-zA-Z0-9-]+\.key\./.test(key)).length,
+            };
+        });
+        const [referencedRead, listed] = await Promise.all([read, enumerate]);
+        return {
+            connectionCount: data.connections.length,
+            selectedConnectionPresent,
+            hasCredentialReference: !!slot,
+            referencedRead,
+            enumeration: typeof listed === 'string' ? listed : listed.status,
+            legacyAliasPresent: typeof listed === 'object' && listed.status === 'available' ? listed.aliases : null,
+            storedConnectionSlotCount: typeof listed === 'object' && listed.status === 'available' ? listed.count : null,
+        };
     }
 
     storeKey(id: string, value: string): Promise<void> {

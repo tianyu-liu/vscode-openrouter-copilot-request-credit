@@ -5,7 +5,7 @@ import {
     DEFAULT_CONNECTION_NAME, OPENROUTER_BASE_URL, nextConnectionName,
     type ConnectionDefinition, type ConnectionInput, type ConnectionPatch, type ManualModel,
 } from './connections';
-import { isOpenRouterApiKey } from './connectionCredentials';
+import { credentialReadMessage, isOpenRouterApiKey } from './connectionCredentials';
 import {
     presetSlugFromPickerValue,
     stripTemplateComments,
@@ -17,13 +17,14 @@ import {
     type SessionCost,
 } from './provider';
 import {
+    accountCreditTotals,
     buildDetail,
-    effectiveIncludeByok,
-    formatReset,
+    formatLocalDateTime,
+    formatUsd,
     KeyInfo,
     ResetPeriod,
-    resetPeriodLabel,
     AccountCredits,
+    type Detail,
     type StatusBarBudgetDisplay,
 } from './logic';
 import {
@@ -40,6 +41,56 @@ const RESET_PERIODS: readonly ResetPeriod[] = ['daily', 'weekly', 'monthly', 'ne
 
 function helpText(text: string): string {
     return `<p class="helptext">${text}</p>`;
+}
+
+function noteList(items: readonly string[], id?: string): string {
+    return `<ul class="helptext notes"${id ? ` id="${id}"` : ''}>${items.map(item => `<li>${item}</li>`).join('')}</ul>`;
+}
+
+function renderBudgetTable(detail: Detail): string {
+    if (!detail.budgets.length) return '';
+    const limitingLabel = esc(t('Limiting'));
+    const limitingExplanation = esc(t('OpenRouter uses this budget to determine how much this key can spend.'));
+    const limitingMarker = `<span class="budget-marker limiting" id="limitingBudget" tabindex="0" `
+        + `title="${limitingExplanation}" `
+        + `aria-label="${limitingLabel}: ${limitingExplanation}">${limitingLabel}</span>`;
+    const levels = [
+        ['Workspace', 'Combined spend across this workspace'],
+        ['Member', 'Spend by this member and their keys'],
+        ['API key', 'Spend on this key alone'],
+    ] as const;
+    const headers = ['Guardrail / key limit', 'Period', 'Limit', 'Spent', 'Left', 'Reset', 'BYOK'];
+    const groups = levels.map(([level, description]) => {
+        const rows = detail.budgets.filter(row => row.level === level);
+        if (!rows.length) return '';
+        return `<tbody><tr class="budget-level"><th scope="rowgroup" colspan="${headers.length}">
+            ${esc(t(level))} <span>${esc(t(description))}</span></th></tr>
+            ${rows.map(row => `<tr${row.effective
+                ? ` class="effective-budget${detail.background === 'error' ? ' exhausted' : ''}"` : ''}>
+                <th scope="row" class="budget-scope"><span>${esc(row.scope)}</span>${
+                    row.effective ? ` ${limitingMarker}` : ''}</th>
+                <td>${esc(row.period)}</td><td>${esc(row.limit)}</td><td>${esc(row.spend)}</td>
+                <td class="budget-left">${esc(row.remaining)}</td><td>${esc(row.resetDate)}</td><td>${esc(row.byok)}</td>
+            </tr>`).join('')}</tbody>`;
+    }).join('');
+    const notes: string[] = [];
+    if (detail.budgets.some(row => row.effective)) {
+        notes.push(t('<strong>Limiting</strong> marks the budget OpenRouter reports as the active spending constraint. Each budget has its own remaining amount.'));
+    }
+    if (detail.budgets.some(row => row.scopeId === 'workspace_default_member' || row.scopeId === 'workspace_default_key')) {
+        notes.push(t('<strong>Workspace default</strong> means the workspace’s default guardrail supplies the budget for the member or key shown.'));
+    }
+    if (detail.budgets.some(row => row.scopeId === 'key_limit')) {
+        notes.push(t('<strong>Key limit</strong> is set directly on this key in OpenRouter.'));
+    }
+    notes.push(t('<strong>BYOK</strong> shows what counts toward each budget or key limit. {0} counts both OpenRouter credit spend and BYOK spend. {1} counts OpenRouter credit spend only.',
+        esc(t('Included')), esc(t('Excluded'))));
+    const label = esc(t('Applicable budgets'));
+    return `<div id="budgetTable" class="table-scroll" tabindex="0" role="region" aria-label="${label}">
+        <table class="rows budgets">
+        <caption class="tabletitle">${label}</caption>
+        <thead><tr>${headers.map(label => `<th scope="col">${esc(t(label))}</th>`).join('')}</tr></thead>
+        ${groups}</table></div>${noteList(notes)}`;
 }
 
 export interface PanelSettings {
@@ -145,7 +196,10 @@ export function renderSessionCosts(sessions: SessionCost[] | undefined, generic 
     }
     const rows = chats.map((session, index) => renderSessionDetails(session, index === 0, generic)).join('');
     const unattributedHtml = unattributed ? renderSessionDetails(unattributed, chats.length === 0, generic) : '';
-    return `${rows}${unattributedHtml}${helpText(t('Up to {0} recent chats are stored locally and shown newest first.', MAX_TRACKED_SESSIONS))}`;
+    return `${rows}${unattributedHtml}${noteList([
+        t('<strong>Local history</strong> shows up to {0} chats, most recently used first.', MAX_TRACKED_SESSIONS),
+        ...(generic ? [] : [t('<strong>BYOK session costs</strong> use the provider’s reported cost when OpenRouter reports zero.')]),
+    ])}`;
 }
 
 /** One collapsible spend entry; the unattributed bucket explains itself. */
@@ -169,11 +223,11 @@ function renderSessionDetails(session: SessionCost, open: boolean, generic = fal
         })
         .join('');
     const cacheShare = cacheShareSuffix(session);
-    const updated = session.updatedAt >= 1e12 ? formatReset(new Date(session.updatedAt), true) : undefined;
+    const updated = session.updatedAt >= 1e12 ? formatLocalDateTime(new Date(session.updatedAt), true) : undefined;
     const cost = costAmountText(session);
     const calls = session.calls === 1 ? t('{0} call', session.calls) : t('{0} calls', session.calls);
     return `<details class="session"${open ? ' open' : ''}>
-                        <summary>
+                        <summary id="session-${esc(encodeURIComponent(session.sessionId))}">
                             <span class="sessioncost">${esc(cost)}</span>
                             <span class="sessionname">${esc(label)}</span>
                             <span class="muted">${esc(calls)}${esc(cacheShare)}</span>
@@ -187,11 +241,13 @@ function renderSessionDetails(session: SessionCost, open: boolean, generic = fal
                                 <tbody>${routeRows}</tbody>
                             </table>
                             ${session.sessionId === UNATTRIBUTED_SESSION_ID
-                                ? helpText(t('This spend came from requests without a Copilot chat identifier.'))
+                                ? noteList([t('<strong>Unattributed spend</strong> comes from requests without a Copilot chat ID.')])
                                 : helpText(t(generic ? 'Session <code>{0}</code>' : 'OpenRouter session <code>{0}</code>', esc(session.sessionId)))}
                         </div>
                     </details>`;
 }
+
+export type CredentialStatus = 'pending' | 'present' | 'missing' | 'failed';
 
 export interface PanelRenderOptions {
     connections?: ConnectionDefinition[];
@@ -203,6 +259,7 @@ export interface PanelRenderOptions {
     refreshIntervalMinutes?: number;
     fetchedAt?: Date;
     maskedKey?: string;
+    credentialStatus?: CredentialStatus;
     accountCredits?: AccountCredits;
     errorMessage?: string;
     template?: Record<string, unknown>;
@@ -210,6 +267,81 @@ export interface PanelRenderOptions {
     presetConfig?: Record<string, unknown>;
     sessions?: SessionCost[];
     settings?: Partial<PanelSettings>;
+}
+
+function timeZoneNote(): string {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return timeZone && !/^[+-]/.test(timeZone)
+        ? t('All times in {0}', timeZone)
+        : t('All times use the extension host’s local time');
+}
+
+export function renderCreditContent(options: PanelRenderOptions) {
+    const { info, accountCredits, fetchedAt, errorMessage,
+        credentialStatus = options.maskedKey ? 'present' : 'missing' } = options;
+    const maskedKey = options.maskedKey ?? '';
+    const keyNotice = credentialStatus === 'pending' ? t('Checking saved key…')
+        : credentialStatus === 'failed' ? t('Unable to read the saved key.') : undefined;
+    const keyState = maskedKey && !keyNotice
+        ? `<span class="ok">✓ ${esc(t('Key saved'))}</span>`
+        : `<span class="muted">${esc(keyNotice ?? t('No key saved'))}</span>`;
+    const clearKey = maskedKey || credentialStatus === 'failed'
+        ? `<button id="clearKey" class="secondary" type="button">${esc(t('Clear key'))}</button>` : '';
+    const keyHelp = credentialStatus === 'failed' ? esc(credentialReadMessage()) : maskedKey
+        ? t('<strong>Saved key</strong> stays in use if you leave this field blank. Enter a new key to replace it.')
+        : t('<strong>API keys</strong> can be added after saving the connection.');
+    const detail = info ? buildDetail(info, accountCredits) : undefined;
+    const usageLabel = esc(t('Key usage'));
+    const keyUsage = detail
+        ? `<div id="usageTable" class="table-scroll" tabindex="0" role="region" aria-label="${usageLabel}">
+           <table class="rows" aria-describedby="keyUsageHelp">
+               <caption class="tabletitle">${usageLabel}</caption>
+               <thead><tr><th class="col">${t('OpenRouter')}</th><th class="col">${t('BYOK')}</th><th class="col">${t('Total')}</th><th class="label">${t('Period')}</th></tr></thead>
+               <tbody>${detail.rows.map(r => `<tr>
+                   <td class="col">${esc(r.orValue)}</td>
+                   <td class="col">${esc(r.byokValue)}</td>
+                   <td class="col sum">${esc(r.sumValue)}</td>
+                   <td class="label">${esc(r.label)}</td></tr>`).join('')}</tbody>
+           </table></div>
+           ${noteList([
+               t('<strong>OpenRouter credits</strong> pay for model usage when a request uses OpenRouter’s provider access.'),
+               t('<strong>BYOK (Bring Your Own Key)</strong> uses a model provider key configured in OpenRouter. The model usage follows that key’s provider billing terms. Depending on your OpenRouter plan and BYOK allowance, a separate routing fee may come out of your OpenRouter credits.'),
+               t('<strong>Total usage</strong> adds the OpenRouter and BYOK amounts reported for this key.'),
+           ], 'keyUsageHelp')}`
+        : '';
+    const incompleteBudgets = detail?.mode === 'native' && !detail.budgetsComplete
+        ? helpText(t('Some applicable budgets could not be read from OpenRouter’s response.')) : '';
+    const credits = accountCreditTotals(accountCredits);
+    const accountSummary = credits
+        ? `<dl class="account-credits${credits.balance <= 0 ? ' exhausted' : ''}">
+            <div class="account-balance"><dt>${t('OpenRouter account balance')}</dt><dd>${esc(formatUsd(credits.balance))}</dd></div>
+        </dl>`
+        : '';
+    const remainingLine = detail?.mode === 'legacy'
+        ? `<div class="remainingline${detail.background === 'error' ? ' exhausted' : ''}"><span class="label">${t('Remaining')}</span><span class="limitvalue">${esc(detail.remaining)} / ${esc(detail.limitValue)}</span><span class="muted">${esc(t('Next reset: {0}', detail.resetDate))}</span></div>`
+        : '';
+    const freeTierLine = info?.is_free_tier === true ? helpText(t('Free-tier key')) : '';
+    const modeLine = detail?.modeText ? helpText(esc(detail.modeText)) : '';
+    const errorBanner = errorMessage
+        ? `<div class="errbanner">${esc(errorMessage)}</div>`
+        : '';
+    const updatedLine = `<div class="keyline updatedline">
+            <div class="refresh-meta">
+                ${fetchedAt ? `<span class="muted">${t('Last refreshed {0}', esc(formatLocalDateTime(fetchedAt, true)))}</span>` : ''}
+                <span class="muted">${esc(timeZoneNote())}</span>
+            </div>
+            <button id="refresh" class="secondary" type="button">${t('Refresh')}</button>
+        </div>`;
+    return {
+        maskedKey, keyHelp, savedKeyState: keyState + clearKey,
+        errorBanner,
+        creditUsage: detail
+            ? keyUsage + freeTierLine + accountSummary + remainingLine + modeLine
+                + renderBudgetTable(detail) + incompleteBudgets
+            : helpText(esc(credentialStatus === 'missing' ? t('Save an API key in Settings to see budgets and usage.')
+                : credentialStatus === 'pending' ? t('Checking saved key…') : t('Refresh to load budgets and usage.'))),
+        creditUpdated: updatedLine,
+    };
 }
 
 export function renderPanelHtml(options: PanelRenderOptions, allowProxyConnections = false): string {
@@ -231,11 +363,9 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     const details = selected && selected === connection ? options : undefined;
     const {
         info,
-        limit = connection?.settings.creditLimit ?? 0,
-        resetPeriod = connection?.settings.creditResetPeriod ?? 'daily',
-        includeByok = connection?.settings.creditIncludeByok ?? true,
         fetchedAt,
         maskedKey,
+        credentialStatus = maskedKey ? 'present' : 'missing',
         accountCredits,
         errorMessage,
         template,
@@ -249,63 +379,8 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     const isLegacyCompatible = connection?.kind === 'openai-compatible';
     const jsonForScript = (value: unknown): string => JSON.stringify(value).replace(/</g, '\\u003c');
     const nonce = randomBytes(16).toString('hex');
-    const detail = info ? buildDetail(info, limit, resetPeriod, includeByok, accountCredits) : undefined;
-    const usageTable = detail
-        ? `<table class="rows">
-               <caption class="tabletitle">${t('Usage')}</caption>
-               <thead><tr><th class="col">${t('OpenRouter')}</th><th class="col">${t('BYOK')}</th><th class="col">${t('Sum')}</th><th class="label">${t('Period')}</th></tr></thead>
-               <tbody>${detail.rows
-            .map((r, i) => {
-                const hl = (col: 'or' | 'sum'): string =>
-                    detail.highlight !== null && detail.highlight.row === i && detail.highlight.col === col
-                        ? ' hl'
-                        : '';
-                return `<tr>
-                           <td class="col${hl('or')}">${esc(r.orValue)}</td>
-                           <td class="col">${esc(r.byokValue)}</td>
-                           <td class="col sum${hl('sum')}">${esc(r.sumValue)}</td>
-                           <td class="label">${esc(r.label)}</td></tr>`;
-            })
-            .join('')}</tbody>
-           </table>`
-        : '';
-    const rollingWeekly = detail?.resetPeriod === 'weekly' && detail.highlight !== null;
-    const resetText = rollingWeekly
-        ? t('Rolling 7-day window')
-        : t('Next reset: {0}', detail?.resetDate ?? t('No reset'));
-    const remainingLine = detail
-        ? `<div class="remainingline${detail.background === 'error' ? ' exhausted' : ''}"><span class="label">${t('Remaining')}</span><span class="limitvalue">${esc(detail.remaining)} / ${esc(detail.limitValue)}</span><span class="muted">${esc(resetText)}</span></div>`
-        : '';
-    const freeTierLine = detail
-        ? helpText(t('Free tier: {0}', detail.freeTier))
-        : '';
-    const modeLine = detail ? helpText(esc(detail.modeText)) : '';
-    const errorBanner = errorMessage
-        ? `<div class="errbanner">${esc(errorMessage)}</div>`
-        : '';
-    const keyState = maskedKey
-        ? `<span class="ok">\u2713 ${t('Key saved')}</span>`
-        : `<span class="muted">${t('No key saved')}</span>`;
-    const autoMode = detail?.mode === 'auto';
-    const includeByokShown = autoMode && info ? effectiveIncludeByok(info, includeByok) : includeByok;
-    const limitFieldValue = autoMode
-        ? detail?.limitNum != null ? String(detail.limitNum) : ''
-        : String(limit);
-    const periodSelection = autoMode ? detail?.resetPeriod ?? resetPeriod : resetPeriod;
-    const limitLine = `<div class="limitline">
-               <label class="limitlabel" for="limit">${t('Spending limit')}</label>
-               <span>$</span>
-                <input type="number" id="limit" min="0" step="0.01" value="${esc(limitFieldValue)}"${autoMode ? ' disabled' : ''} />
-               <select id="resetPeriod" aria-label="${t('Spending limit reset period')}" title="${t('How often the local spending limit resets')}"${autoMode ? ' disabled' : ''}>
-                   ${RESET_PERIODS.map((p) => `<option value="${p}" ${periodSelection === p ? 'selected' : ''}>${resetPeriodLabel(p)}</option>`).join('')}
-               </select>
-                <label class="optlabel"><input type="checkbox" id="includeByok" ${includeByokShown ? 'checked' : ''}${autoMode ? ' disabled' : ''} title="${autoMode ? t('Set on the API key; local controls apply only when the key has none') : t('Count bring-your-own-key usage in the remaining balance')}" /> ${t('Include BYOK usage')}${autoMode ? t(' (set on the key)') : ''}</label>
-           </div>`;
+    const missingKeyNote = t('<strong>API keys</strong> can be added after saving the connection.');
     const sessionCostHtml = renderSessionCosts(sessions, !isOpenRouter);
-    const updatedLine = `<div class="keyline updatedline">
-            ${fetchedAt ? `<span class="muted">${t('Updated {0}', esc(formatReset(fetchedAt, true)))}</span>` : ''}
-            <button id="refresh" class="secondary" type="button">${t('Refresh')}</button>
-        </div>`;
     const templateValue = template ? JSON.stringify(template, null, 2) : '';
     const selectedPreset = templatePresetSlug(template) ?? '';
     const presetComment = template && presetConfig && selectedPreset !== ''
@@ -331,7 +406,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             )
             .join('')}
         </select>`;
-    const presetsHint = presets === undefined
+    const presetsHint = credentialStatus === 'failed' || credentialStatus === 'pending' ? '' : presets === undefined
         ? helpText(t('Presets could not be loaded for this key.'))
         : presets.length === 0
             ? helpText(t('No presets found for this key.'))
@@ -345,11 +420,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     const outputReserveMaxTokens = settings.outputReserveMaxTokens ?? DEFAULT_OUTPUT_RESERVE_MAX_TOKENS;
     const ktok = (tokens: number): string => String(parseFloat((tokens / 1000).toFixed(3)));
     const live = {
-        errorBanner,
-        creditUsage: detail ? `${modeLine}<div class="table-scroll">${usageTable}</div>${freeTierLine}${remainingLine}`
-            : helpText(t(maskedKey ? 'Refresh to load credit usage.' : 'Save an API key in Settings to see credit usage.')),
-        creditLimit: limitLine,
-        creditUpdated: updatedLine,
+        ...renderCreditContent({ info, accountCredits, fetchedAt, errorMessage, credentialStatus, maskedKey }),
         sessionSpend: sessionCostHtml,
         presetOptions: `<div class="keyline"><label class="optlabel" for="presetSelect">${t('Preset')}</label>
             ${presetSelectHtml}</div>${presetsHint}`,
@@ -365,10 +436,14 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-<!--PANEL-NONCE-->'">
 <style>
     .wrap { max-width: 1100px; }
+    .settings-layout { display: grid; gap: 24px 32px; }
+    .settings-layout > * { min-width: 0; }
+    .settings-layout > .section { margin-bottom: 0; }
     .group-management { max-width: 700px; }
     .group-management [hidden] { display: none !important; }
     .connection-url { overflow-wrap: anywhere; }
     .table-scroll { overflow-x: auto; }
+    .table-scroll:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
     body { font-family: var(--vscode-font-family); padding: 16px 20px; color: var(--vscode-foreground); }
     .section { margin-bottom: 22px; }
     .tabs { display: flex; overflow-x: auto; gap: 2px; border-bottom: 1px solid var(--vscode-panel-border, rgba(0,0,0,0.15)); margin: 0 0 16px; }
@@ -377,8 +452,12 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     .tab[aria-selected="true"] { color: var(--vscode-foreground); border-bottom-color: var(--vscode-focusBorder); }
     .tab:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -2px; }
     .tab-panel[hidden] { display: none; }
-    .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: .05em;
-                     font-weight: 600; color: var(--vscode-foreground); margin-bottom: 10px; }
+    .section-title { font-size: 16px; font-weight: 600; margin: 0 0 10px; }
+    .subsection-title { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
+    .section-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+                       gap: 4px 12px; margin-bottom: 10px; }
+    .section-heading .section-title, .section-heading .subsection-title { margin: 0; }
+    .section-divider { border-top: 1px solid var(--vscode-panel-border); padding-top: 16px; }
     .keyline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
     .connection-toolbar { margin-top: 12px; }
     .connection-toolbar select { flex: 1; min-width: 0; }
@@ -391,8 +470,9 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     .connection-form .credential-summary { overflow-wrap: anywhere; }
     .connection-actions { border-top: 1px solid var(--vscode-panel-border); padding-top: 14px; }
     .connection-actions #deleteConnection { margin-left: auto; }
-    .fieldgroup { display: inline-flex; align-items: center; gap: 8px; }
-    .fieldgroup .muted { font-style: normal; }
+    .reserve-fields { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+    .fieldgroup { display: grid; grid-template-columns: auto auto; align-items: center; gap: 4px 6px; }
+    .fieldgroup label { grid-column: 1 / -1; }
     textarea {
         background: var(--vscode-input-background); color: var(--vscode-input-foreground);
         border: 1px solid var(--vscode-input-border, transparent); padding: 8px;
@@ -436,10 +516,17 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
                  background: var(--vscode-inputValidation-errorBackground, rgba(255, 0, 0, 0.1));
                  border: 1px solid var(--vscode-inputValidation-errorBorder, rgba(255, 0, 0, 0.4));
                  padding: 6px 10px; margin: 0 0 10px; border-radius: 4px; }
-    .limitline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 10px; }
-    .limitlabel { color: var(--vscode-descriptionForeground, #888); }
     .limitvalue { font-size: 1.5em; font-weight: 600; }
-    .updatedline { justify-content: flex-start; gap: 12px; align-items: baseline; }
+    .keyline.updatedline { flex-wrap: nowrap; gap: 8px 12px; align-items: center; margin: 0; font-size: 12px; }
+    .refresh-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; min-width: 0; overflow-wrap: anywhere; }
+    .status-bar-option { margin: 0 0 10px; }
+    .account-credits { margin: 14px 0 0; padding-top: 10px; border-top: 1px solid var(--vscode-panel-border); }
+    .account-balance { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+    .account-credits dt { font-size: 12px; color: var(--vscode-descriptionForeground, #888); }
+    .account-credits dd { margin: 0; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .preset-controls { margin-bottom: 12px; }
+    .preset-controls .keyline { margin-bottom: 0; }
+    .request-actions { margin-top: 8px; }
     .rows { border: 1px solid var(--vscode-panel-border, rgba(0,0,0,0.15)); border-radius: 4px;
             border-collapse: collapse; margin-top: 10px; }
     caption.tabletitle { text-align: left; font-size: 12px; text-transform: uppercase;
@@ -456,11 +543,29 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     .label { color: var(--vscode-descriptionForeground, #888); white-space: nowrap; }
     .col { font-variant-numeric: tabular-nums; font-weight: 500; }
     .col.sum { font-weight: 600; }
-    .rows td.hl { background: var(--vscode-editor-selectionBackground, rgba(135, 206, 250, 0.25)); font-weight: 700; }
+    .budgets { width: 100%; white-space: nowrap; }
+    .budgets th, .budgets td { padding: 6px 10px; text-align: left; }
+    .budgets th { white-space: normal; }
+    .budgets .budget-scope { white-space: normal; min-width: 110px; font-weight: 400; }
+    .budgets .budget-level th { padding-block: 5px; background: var(--vscode-sideBarSectionHeader-background);
+        border-top: 1px solid var(--vscode-panel-border); font-weight: 600; }
+    .budget-level span { margin-inline-start: 0.75em; font-size: 12px; font-weight: 400;
+        color: var(--vscode-descriptionForeground); }
+    .budgets tr:not(.budget-level) > :nth-child(n+3):nth-child(-n+5) { text-align: right; font-variant-numeric: tabular-nums; }
+    .effective-budget { background: var(--vscode-editor-selectionBackground, rgba(135, 206, 250, 0.25)); }
+    .budget-marker { display: inline-block; border: 1px solid var(--vscode-contrastBorder, transparent);
+                     border-radius: 999px; padding: 1px 4px; font-size: 0.8em; line-height: 1.3; white-space: nowrap;
+                     background: var(--vscode-button-background, #0078d4); color: var(--vscode-button-foreground, #fff); }
+    .budget-marker:focus { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
     .remainingline { display: flex; align-items: baseline; gap: 12px; margin-top: 10px; }
-    .remainingline.exhausted .limitvalue { color: var(--vscode-errorForeground, #f14c4c); }
+    .exhausted .limitvalue, .exhausted .budget-left, .exhausted .account-balance dd {
+        color: var(--vscode-errorForeground, #f14c4c);
+    }
     .muted { color: var(--vscode-descriptionForeground, #888); }
-    .helptext { font-size: 12px; line-height: 1.45; color: var(--vscode-descriptionForeground, #888); margin: 6px 0 0; }
+    .helptext { font-size: 12px; line-height: 1.45; color: var(--vscode-descriptionForeground, #888);
+                margin: 6px 0 0; max-width: 85ch; }
+    .notes { padding-inline-start: 1.3em; max-width: 85ch; }
+    .notes li + li { margin-top: 4px; }
     .sessioncost { font-family: var(--vscode-editor-font-family, monospace); font-weight: 600; }
     details.session { border: 1px solid var(--vscode-panel-border, rgba(0,0,0,0.1));
                       border-radius: 4px; margin: 6px 0; padding: 2px 8px; }
@@ -478,14 +583,20 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     table.routes td { padding: 2px 12px 2px 0; vertical-align: top; }
     table.routes td:last-child, table.routes th:last-child { padding-right: 0; }
     table.routes td.num { text-align: right; }
+    @media (min-width: 940px) {
+        .settings-layout { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); }
+    }
     @media (max-width: 480px) {
         body { padding: 12px; }
         input[type=password], input[type=text] { max-width: 100%; }
         .keyline { align-items: stretch; }
+        .refresh-meta { flex-direction: column; }
         .connection-form { grid-template-columns: minmax(0, 1fr); }
         .connection-toolbar { align-items: stretch; }
         .connection-toolbar .optlabel { flex-basis: 100%; }
         .connection-toolbar select { min-width: 100px; }
+        .budgets th, .budgets td { padding-inline: 3px; }
+        .budgets .budget-scope { min-width: 90px; }
         details.session summary { flex-wrap: wrap; }
         .sessionname { flex-basis: 160px; min-width: 0; overflow-wrap: anywhere; }
         .sessiontime { white-space: normal; overflow-wrap: anywhere; }
@@ -503,9 +614,10 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
     <div id="connectionLoading" role="status" hidden>${t('Loading connection…')}</div>
     <div id="errorBanner"><!--LIVE:errorBanner--></div>
     <section class="tab-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
+    <div class="settings-layout">
     <div class="section group-management">
-        <div class="section-title">${t('Group management')}</div>
-        <p class="helptext">${t('In Copilot, choose a model from the connection you want to use.')}</p>
+        <h2 class="section-title">${t('Connections')}</h2>
+        ${noteList([t('<strong>Model selection</strong> in Copilot determines which connection handles a request.')])}
         <div class="keyline connection-toolbar">
             <label class="optlabel" for="connectionSelect">${t('Connection')}</label>
             <select id="connectionSelect">${connections.map(item => `<option value="${esc(item.id)}"${item.id === connectionId ? ' selected' : ''}>${esc(item.name)}${item.enabled ? '' : ` (${t('Disabled')})`}</option>`).join('')}</select>
@@ -519,17 +631,17 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             <label class="form-field form-wide">${t('Base URL')}<input id="connectionUrl" type="text" required value="${esc(connection?.baseUrl ?? OPENROUTER_BASE_URL)}"${isOpenRouter ? ' disabled' : ''} placeholder="http://localhost:1234/v1" /></label>` : ''}
             <div class="form-field form-wide">
                 <label for="key">${t('API key')}</label>
-                <input type="password" id="key" autocomplete="off" aria-label="${isOpenRouter ? t('OpenRouter API key') : t('Proxy token')}" placeholder="${maskedKey ? esc(maskedKey) : isOpenRouter ? t('OpenRouter API key (sk-or-v1-...)') : t('Proxy token (optional)')}" />
-                <div id="savedKeyState" class="keyline credential-summary">
-                    ${keyState}${maskedKey ? `<button id="clearKey" class="secondary" type="button">${t('Clear key')}</button>` : ''}
-                </div>
-                <p class="helptext" id="keyHelp">${t(maskedKey ? 'Enter a new key to replace the saved key. Leave blank to keep it.' : 'You can save the connection before adding an OpenRouter API key.')}</p>
-                ${maskedKey && allowProxyConnections ? `<p class="helptext" id="endpointKeyHelp" hidden>${t('To change the base URL, enter a replacement key or clear the saved key first.')}</p>` : ''}
-                ${helpText(t('VS Code stores your API key in SecretStorage.'))}
+                <input type="password" id="key" autocomplete="off" aria-label="${isOpenRouter ? t('OpenRouter API key') : t('Proxy token')}" placeholder="<!--LIVE-ATTR:maskedKey-->" />
+                <div id="savedKeyState" class="keyline credential-summary"><!--LIVE:savedKeyState--></div>
+                <ul class="helptext notes">
+                    <li id="keyHelp"><!--LIVE:keyHelp--></li>
+                    ${allowProxyConnections ? `<li id="endpointKeyHelp" hidden>${t('<strong>Base URL changes</strong> require a replacement key or clearing the saved key.')}</li>` : ''}
+                    <li>${t('<strong>Key storage</strong> uses VS Code SecretStorage.')}</li>
+                </ul>
             </div>
             <div class="form-wide">
                 <label class="optlabel"><input type="checkbox" id="connectionEnabled"${connection?.enabled !== false ? ' checked' : ''} /> ${t('Enable connection')}</label>
-                <p class="helptext">${t('Disabling this connection hides its models in Copilot and keeps its key, settings, and history.')}</p>
+                ${noteList([t('<strong>Disabled connections</strong> keep their keys, settings, and history. Their models are hidden in Copilot.')])}
             </div>
             <div class="keyline connection-actions form-wide">
                 <button id="saveConnection" class="primary" type="submit">${t('Save connection')}</button>
@@ -540,13 +652,14 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             </div>
         </form>
     </div>
+    <div>
     <div class="section">
-        <div class="section-title">${t('Shared settings')}</div>
+        <h2 class="section-title">${t('Shared settings')}</h2>
         <div class="keyline">
-            <label class="optlabel" for="statusBarBudgetDisplay">${t('Status bar shows')}</label>
+            <label class="optlabel" for="statusBarBudgetDisplay">${t('Status bar display')}</label>
             <select id="statusBarBudgetDisplay">
-                <option value="remaining"${statusBarBudgetDisplay === 'remaining' ? ' selected' : ''}>${t('Remaining')}</option>
-                <option value="usage"${statusBarBudgetDisplay === 'usage' ? ' selected' : ''}>${t('Usage')}</option>
+                <option value="remaining"${statusBarBudgetDisplay === 'remaining' ? ' selected' : ''}>${t('Remaining balance')}</option>
+                <option value="usage"${statusBarBudgetDisplay === 'usage' ? ' selected' : ''}>${t('Usage in the budget period')}</option>
             </select>
         </div>
         <div class="keyline">
@@ -555,8 +668,11 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
         </div>
     </div>
     <div class="section">
-        <div class="section-title">${t('Output reserve')}</div>
-        <div class="keyline">
+        <div class="section-heading">
+            <h3 class="subsection-title">${t('Output reserve')}</h3>
+            <button id="resetOutputReserve" class="secondary" type="button">${t('Reset to defaults')}</button>
+        </div>
+        <div class="reserve-fields">
             <span class="fieldgroup">
                 <label class="optlabel" for="outputReservePercent">${t('Target')}</label>
                 <input type="number" id="outputReservePercent" min="${OUTPUT_RESERVE_PERCENT_MIN}" max="${OUTPUT_RESERVE_PERCENT_MAX}" step="0.5" aria-label="${t('Output reserve as percent of window')}" value="${esc(String(outputReservePercent))}" />
@@ -572,59 +688,73 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
                 <input type="number" id="outputReserveMaxTokens" min="0.5" step="0.5" aria-label="${t('Upper bound on the output reserve in K')}" value="${esc(ktok(outputReserveMaxTokens))}" />
                 <span class="muted">K</span>
             </span>
-            <button id="resetOutputReserve" class="secondary" type="button">${t('Reset to defaults')}</button>
         </div>
-        ${helpText(t('The reserve sets aside room for the reply. When the model has no reliable output cap, the target is a percentage of its context window, bounded by the lower and upper limits. A reliable cap is bounded only by the upper limit. 1 K equals 1,000 tokens.'))}
+        ${noteList([
+            t('<strong>Output reserve</strong> sets aside tokens for the reply. When the model reports a usable output limit, the reserve uses that limit up to the configured maximum. Otherwise, it uses the target share of the context window within the token limits.'),
+            t('<strong>Token units</strong> are shown in thousands. 1 K equals 1,000 tokens.'),
+        ])}
     </div>
     <div class="section">
-        <div class="section-title">${t('Prompt safeguard')}</div>
+        <h3 class="subsection-title">${t('Prompt safeguard')}</h3>
         <label class="optlabel"><input type="checkbox" id="sanitizeBase64" ${sanitizeBase64Content ? 'checked' : ''} /> ${t('Remove long base64-like text from prompts')}</label>
-        ${helpText(t('Applies to messages, reasoning, and tool arguments. Images are preserved.'))}
+        ${noteList([t('<strong>Prompt cleanup</strong> applies to messages, reasoning, and tool arguments while preserving attached images.')])}
+    </div>
+    </div>
     </div>
     </section>
     <section class="tab-panel" id="panel-connection" role="tabpanel" aria-labelledby="tab-connection-${esc(encodeURIComponent(connectionId))}" tabindex="0" hidden>
     ${connection && !isOpenRouter ? `<p class="helptext connection-url">${esc(connection.baseUrl)}</p>` : ''}
     ${connection?.enabled === false ? `<p class="warn">${t('This connection is disabled. Enable it in Settings to show its models in Copilot.')}</p>` : ''}
-    ${isOpenRouter ? `    <div class="section">
-        <div class="section-title">${t('Credit usage')}</div>
-        <div id="creditUsage"><!--LIVE:creditUsage--></div>
-        <div id="creditLimit"><!--LIVE:creditLimit--></div>
-        ${connection ? `<div class="keyline"><label class="optlabel"><input type="checkbox" id="showBudgetInStatusBar"${showBudgetInStatusBar ? ' checked' : ''} /> ${t('Show this budget in the status bar')}</label></div>` : ''}
-        <div id="creditUpdated"><!--LIVE:creditUpdated--></div>
-    </div>
     <div class="section">
-        <div class="section-title">${t('Model availability')}</div>
-        <label class="optlabel"><input type="checkbox" id="hideUnavailableModels" ${hideUnavailableModels ? 'checked' : ''} /> ${t('Hide models this key cannot use')}</label>
-        ${helpText(t('If OpenRouter can’t check this key’s access, the model picker shows the full catalog.'))}
+        <div class="section-heading">
+            <h2 class="section-title" id="credit-usage">${isOpenRouter ? t('Budget and usage') : t('Usage')}</h2>
+            ${isOpenRouter ? '<div id="creditUpdated"><!--LIVE:creditUpdated--></div>' : ''}
+        </div>
+        ${isOpenRouter && connection ? `<div class="status-bar-option">
+            <label class="optlabel"><input type="checkbox" id="showBudgetInStatusBar" aria-describedby="statusBarBudgetNote"${showBudgetInStatusBar ? ' checked' : ''} /> ${t('Show this key’s budget or usage in the status bar')}</label>
+            ${noteList([t('<strong>{0}</strong> mode shows only the amount left in the budget marked <strong>{1}</strong> when budgets apply.',
+                esc(t('Remaining balance')), esc(t('Limiting')))], 'statusBarBudgetNote')}
+        </div>` : ''}
+        ${isOpenRouter ? '<div id="creditUsage"><!--LIVE:creditUsage--></div>'
+        : noteList([t('<strong>Proxy usage</strong> and reported costs are tracked locally by session.')])}
     </div>
-` : `<div class="section"><div class="section-title">${t('Usage')}</div>
-        ${helpText(t('Session usage and reported cost are tracked locally. Direct OpenRouter credit and preset APIs are not called through a proxy.'))}
-    </div>
-    <div class="section"><div class="section-title">${t('Model availability')}</div>
-        <p class="helptext">${t('The proxy supplies the available models. If discovery fails, no models are offered until it succeeds.')}</p>
-    </div>`}
-    <div class="section">
-        <div class="section-title">${t('Session spend')}</div>
+    <div class="section section-divider">
+        <div class="section-heading">
+            <h2 class="section-title" id="session-spend">${t('Session spend')}</h2>
+            ${isOpenRouter ? '' : helpText(esc(timeZoneNote()))}
+        </div>
         <div id="sessionSpend"><!--LIVE:sessionSpend--></div>
-        ${isOpenRouter ? helpText(t('When OpenRouter reports zero for a BYOK request, the total uses the upstream provider’s reported cost.')) : ''}
     </div>
-    ${isOpenRouter ? `<div class="section">
-        <div class="section-title">${t('Presets')}</div>
-        <div id="presetOptions"><!--LIVE:presetOptions--></div>
-        ${helpText(t('Selecting a preset replaces the saved request. The “No preset loaded” option clears it. Copy fields from the comments into the request JSON to override the preset.'))}
-        ${helpText(t('Selecting an <code>@preset/&lt;slug&gt;</code> model in the picker uses that preset for the model, overriding the saved request’s preset.'))}
-    </div>` : ''}
-
-    <div class="section">
-        <div class="section-title">${t('Custom request')}</div>
+    <div class="section section-divider">
+        <h2 class="section-title" id="custom-request">${t('Custom request')}</h2>
+        ${isOpenRouter ? `<div class="preset-controls">
+            <div id="presetOptions"><!--LIVE:presetOptions--></div>
+            ${noteList([
+                t('<strong>Preset selection</strong> replaces the saved request. Choose “No preset loaded” to clear it.'),
+                t('<strong>Preset overrides</strong> go in the request JSON. Copy fields from the commented preset to edit them.'),
+            ])}
+        </div>` : ''}
         <textarea id="template" aria-label="${t('Custom request JSON')}" rows="10" placeholder="${t('Paste a request body from the OpenRouter Request Builder.')}"></textarea>
-        <div class="keyline">
+        <div class="keyline request-actions">
             <button id="saveTemplate" class="primary" type="button">${t('Save request')}</button>
         </div>
-        ${helpText(t('Copilot supplies the model, conversation, and tools. Responses stream automatically. Pasted <code>model</code>, <code>messages</code>, and <code>prompt</code> fields are ignored.'))}
-        ${isLegacyCompatible ? '' : `
-        ${helpText(t('Set thinking effort in the model picker. Other <code>reasoning</code> options are kept. A pasted <code>provider</code> object is sent as entered.'))}
-        ${helpText(t('Models with IDs starting with <code>anthropic/</code> or <code>~anthropic/</code> get a top-level 5-minute <code>cache_control</code> breakpoint unless you set one in the request.'))}`}
+        ${noteList([
+            t('<strong>Copilot</strong> supplies the model, conversation, and tools. The extension ignores pasted <code>model</code>, <code>messages</code>, and <code>prompt</code> fields.'),
+            ...(isLegacyCompatible ? [] : [
+                t('<strong>Thinking effort</strong> comes from the model picker. The request keeps other <code>reasoning</code> options.'),
+                t('<strong>Provider routing</strong> uses the <code>provider</code> object as entered.'),
+                t('<strong>Anthropic caching</strong> defaults to a top-level 5-minute <code>cache_control</code> breakpoint for <code>anthropic/</code> and <code>~anthropic/</code> models. Set your own <code>cache_control</code> to override it.'),
+            ]),
+        ])}
+    </div>
+    <div class="section section-divider">
+        <h2 class="section-title">${t('Model picker')}</h2>
+        ${isOpenRouter ? `<label class="optlabel"><input type="checkbox" id="hideUnavailableModels" ${hideUnavailableModels ? 'checked' : ''} /> ${t('Hide models this key cannot use')}</label>
+        ${noteList([
+            t('<strong>Model access</strong> comes from OpenRouter. The picker shows the full catalog if the check fails.'),
+            t('<strong>Preset models</strong> selected as <code>@preset/&lt;slug&gt;</code> override the preset in the saved request.'),
+        ])}`
+        : noteList([t('<strong>Proxy models</strong> appear once the proxy supplies its available catalog.')])}
     </div>
     </section>
 
@@ -696,6 +826,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             if (viewingConnection) document.getElementById('panel-connection').setAttribute('aria-labelledby', tab.id);
             document.getElementById('connectionLoading').hidden = !loading;
             document.getElementById('connectionForm').hidden = loading;
+            templateEl.disabled = loading;
             document.getElementById('connectionSelect').value = requestedConnectionId ?? connectionId;
             showConnectionEditorMode();
         };
@@ -709,7 +840,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
         };
         const activateTab = (tab) => {
             if (draft.activeTab !== tab.id) {
-                keyEl.value = '';
+                resetKeyInput();
                 validateConnectionKey();
             }
             draft.activeTab = tab.id;
@@ -758,11 +889,19 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             persistStateSoon();
         });
         const keyEl = document.getElementById('key');
+        const pendingKeys = new Map();
+        let keySequence = 0;
+        const resetKeyInput = () => {
+            pendingKeys.clear();
+            keyEl.value = '';
+        };
+        let savedMaskedKey = <!--LIVE-JSON:maskedKey-->;
+        let savedKeyHelp = <!--LIVE-JSON:keyHelp-->;
         const looksLikeOpenRouterKey = ${allowProxyConnections ? isOpenRouterApiKey.toString() : '() => false'};
         const validateConnectionKey = () => {
             if (!connectionKind) return true;
             const kind = connectionKind.value;
-            const value = keyEl.value.trim() || (!creatingConnection ? ${jsonForScript(maskedKey ?? '')} : '');
+            const value = keyEl.value.trim() || (!creatingConnection ? savedMaskedKey : '');
             const prohibited = kind !== 'openrouter' && looksLikeOpenRouterKey(value);
             keyEl.setCustomValidity(prohibited
                 ? ${jsonForScript(allowProxyConnections ? t('OpenRouter API keys cannot be used with a proxy. Use a proxy token or leave the key blank.') : '')}
@@ -770,11 +909,12 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             return !prohibited;
         };
         bind('key', 'input', validateConnectionKey);
-        bind('clearKey', 'click', () => {
-            keyEl.value = '';
+        const bindClearKey = () => bind('clearKey', 'click', () => {
+            resetKeyInput();
             rememberConnectionEditor();
             post('clearKey');
         });
+        bindClearKey();
         let presetEl;
         const restorePreset = (value) => {
             if (!presetEl) return;
@@ -843,13 +983,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             persistState();
             vsc.postMessage({ type: 'resetOutputReserve' });
         });
-        const bindCreditLimit = () => {
-            bind('limit', 'change', () => post('saveLimit', document.getElementById('limit').value));
-            bind('resetPeriod', 'change', () => post('saveResetPeriod', document.getElementById('resetPeriod').value));
-            bind('includeByok', 'change', () => post('saveIncludeByok', document.getElementById('includeByok').checked));
-        };
         const bindCreditRefresh = () => bind('refresh', 'click', () => post('refresh'));
-        bindCreditLimit();
         bindCreditRefresh();
         bind('showBudgetInStatusBar', 'change', () => {
             post('saveShowBudgetInStatusBar', document.getElementById('showBudgetInStatusBar').checked);
@@ -897,15 +1031,15 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
         };
         const updateKeyHint = () => {
             const kind = connectionKind?.value ?? 'openrouter';
-            const keepingKey = !creatingConnection && ${JSON.stringify(!!maskedKey)};
-            keyEl.placeholder = keepingKey ? ${jsonForScript(maskedKey ?? '')}
+            const keepingKey = !creatingConnection && !!savedMaskedKey;
+            keyEl.placeholder = keepingKey ? savedMaskedKey
                 : kind === 'openrouter' ? ${jsonForScript(t('OpenRouter API key (sk-or-v1-...)'))}
                 : ${jsonForScript(allowProxyConnections ? t('Proxy token (optional)') : '')};
-            document.getElementById('keyHelp').textContent = keepingKey
-                ? ${jsonForScript(t('Enter a new key to replace the saved key. Leave blank to keep it.'))}
+            document.getElementById('keyHelp').innerHTML = !creatingConnection && (keepingKey || kind === 'openrouter')
+                ? savedKeyHelp
                 : kind === 'openrouter'
-                    ? ${jsonForScript(t('You can save the connection before adding an OpenRouter API key.'))}
-                    : ${jsonForScript(allowProxyConnections ? t('Use a proxy token, or leave blank if authentication is not required. OpenRouter keys (sk-or-...) are not accepted.') : '')};
+                    ? ${jsonForScript(missingKeyNote)}
+                    : ${jsonForScript(allowProxyConnections ? t('<strong>Proxy authentication</strong> uses a proxy token. Leave the field blank if the proxy does not require one.') : '')};
             const endpointHelp = document.getElementById('endpointKeyHelp');
             if (endpointHelp) endpointHelp.hidden = !keepingKey
                 || connectionUrl.value.trim().replace(/\\/+$/, '') === ${jsonForScript(connection?.baseUrl ?? '')};
@@ -978,7 +1112,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
         }
         updateConnectionType();
         bind('connectionSelect', 'change', () => {
-            keyEl.value = '';
+            resetKeyInput();
             validateConnectionKey();
             requestConnection(document.getElementById('connectionSelect').value);
         });
@@ -990,7 +1124,7 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             if (connectionUrl) connectionUrl.value = directBaseUrl;
             if (connectionKind) connectionKind.value = 'openrouter';
             document.getElementById('connectionEnabled').checked = true;
-            keyEl.value = '';
+            resetKeyInput();
             keyEl.disabled = false;
             updateConnectionType();
             showConnectionEditorMode();
@@ -1001,14 +1135,14 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             creatingConnection = false;
             forgetConnectionEditor();
             persistState();
-            const saved = ${jsonForScript(connection ?? {})};
-            customBaseUrl = saved.kind !== 'openrouter' ? saved.baseUrl || '' : '';
-            document.getElementById('connectionName').value = saved.name || ${jsonForScript(newConnectionName)};
-            if (connectionUrl) connectionUrl.value = saved.baseUrl || directBaseUrl;
+            const saved = JSON.parse(connectionEditorBase);
+            customBaseUrl = saved.kind !== 'openrouter' ? saved.baseUrl : '';
+            document.getElementById('connectionName').value = saved.name;
+            if (connectionUrl) connectionUrl.value = saved.baseUrl;
             if (connectionKind) connectionKind.value = saved.kind === 'openai-compatible'
-                ? 'gateway' : saved.kind || 'openrouter';
-            document.getElementById('connectionEnabled').checked = saved.enabled !== false;
-            keyEl.value = '';
+                ? 'gateway' : saved.kind;
+            document.getElementById('connectionEnabled').checked = saved.enabled;
+            resetKeyInput();
             keyEl.disabled = false;
             updateConnectionType();
             showConnectionEditorMode();
@@ -1033,7 +1167,13 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
                 vsc.postMessage({ type: 'addConnection', value });
                 return;
             }
-            post('updateConnection', value);
+            if (value.apiKey) {
+                const keySaveId = documentId + ':' + ++keySequence;
+                pendingKeys.set(keySaveId, keyEl.value);
+                vsc.postMessage({ type: 'updateConnection', connectionId, value, keySaveId });
+            } else {
+                post('updateConnection', value);
+            }
         });
         bind('repairModelGroup', 'click', () => {
             if (!creatingConnection) post('repairModelGroup');
@@ -1045,11 +1185,21 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
             ? (tabForConnection(connectionId) ?? tabs[0]).id : initialTab.id;
         requestConnection(requestedConnectionId);
         const applyRefresh = (content) => {
-            for (const id of ['errorBanner', 'creditUsage', 'creditLimit', 'creditUpdated', 'sessionSpend', 'presetOptions']) {
+            const active = document.activeElement;
+            const selection = typeof active?.selectionStart === 'number'
+                ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : undefined;
+            const scroll = Array.from(document.querySelectorAll('.table-scroll'), el => [el.id, el.scrollLeft]);
+            for (const id of ['errorBanner', 'creditUsage', 'creditUpdated', 'sessionSpend', 'presetOptions', 'savedKeyState']) {
                 const element = document.getElementById(id);
                 if (element && typeof content[id] === 'string') element.innerHTML = content[id];
             }
-            if (typeof content.creditLimit === 'string') bindCreditLimit();
+            if (typeof content.savedKeyState === 'string') bindClearKey();
+            if (typeof content.maskedKey === 'string' || typeof content.keyHelp === 'string') {
+                if (typeof content.maskedKey === 'string') savedMaskedKey = content.maskedKey;
+                if (typeof content.keyHelp === 'string') savedKeyHelp = content.keyHelp;
+                updateKeyHint();
+                validateConnectionKey();
+            }
             if (typeof content.creditUpdated === 'string') bindCreditRefresh();
             if (typeof content.preset === 'string') rendered.preset = content.preset;
             if (typeof content.presetOptions === 'string') bindPreset();
@@ -1059,6 +1209,19 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
                 if (typeof content.templateDisplay === 'string') rendered.templateDisplay = content.templateDisplay;
                 showTemplate();
                 persistState();
+            }
+            const target = active?.id && document.getElementById(active.id);
+            if (target && target !== active) {
+                target.focus({ preventScroll: true });
+            }
+            if (selection && target && typeof target.selectionStart === 'number'
+                && (target !== active || target.selectionStart !== selection[0]
+                    || target.selectionEnd !== selection[1] || target.selectionDirection !== selection[2])) {
+                target.setSelectionRange(...selection);
+            }
+            for (const [id, left] of scroll) {
+                const table = document.getElementById(id);
+                if (table) table.scrollLeft = left;
             }
         };
         window.addEventListener('message', (event) => {
@@ -1078,6 +1241,15 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
                 return;
             }
             if (requireConnectionScope ? m.connectionId !== connectionId : m.connectionId && m.connectionId !== connectionId) {
+                return;
+            }
+            if (m.type === 'keySaveResult') {
+                const submitted = pendingKeys.get(m.keySaveId);
+                pendingKeys.delete(m.keySaveId);
+                if (m.saved && !creatingConnection && keyEl.value === submitted) {
+                    resetKeyInput();
+                    validateConnectionKey();
+                }
                 return;
             }
             if (m.type === 'presetSelectionResult') {
@@ -1129,9 +1301,10 @@ export function renderPanel(options: PanelRenderOptions, allowProxyConnections =
 </body>
 </html>`;
     // Keep the layout stable across live updates and nonce rotation.
-    const html = layout.replace(/<!--(PANEL-NONCE|LIVE|LIVE-JSON)(?::(\w+))?-->/g,
+    const html = layout.replace(/<!--(PANEL-NONCE|LIVE|LIVE-JSON|LIVE-ATTR)(?::(\w+))?-->/g,
         (_, type: string, key: keyof typeof live) => {
             if (type === 'PANEL-NONCE') return nonce;
+            if (type === 'LIVE-ATTR') return esc(live[key]);
             return type === 'LIVE' ? live[key] : jsonForScript(live[key]);
         });
     return { html, layout, live, documentId: nonce };
@@ -1147,14 +1320,17 @@ export interface PanelMessage {
     type: string;
     documentId?: string;
     presetMutationId?: string;
+    keySaveId?: string;
     value?: unknown;
     currentKeyMasked?: string;
     connectionId?: string;
 }
 
 export interface PanelDeps {
+    connectionKind?: ConnectionDefinition['kind'];
     selectConnection?: (id: string) => Promise<void>;
     addConnection?: (input: ConnectionInput, apiKey?: string | null) => Promise<void>;
+    finishKeySave?: (keySaveId: string, saved: boolean) => void;
     updateConnection?: (id: string, patch: ConnectionPatch, apiKey?: string | null) => Promise<void>;
     repairModelGroup?: (id: string) => Promise<void>;
     deleteConnection?: (id: string) => Promise<void>;
@@ -1250,21 +1426,31 @@ export async function handlePanelMessage(msg: PanelMessage, deps: PanelDeps, all
             return;
         case 'addConnection':
         case 'updateConnection': {
-            const input = parseConnectionInput(msg.value, allowProxyConnections);
-            if (!input) {
-                deps.error(allowProxyConnections
-                    ? t('Enter a connection name, API type, and an HTTP or HTTPS base URL without credentials, query, or fragment.')
-                    : t('Enter a connection name and use the OpenRouter API endpoint.'));
-                return;
+            let keySaved = false;
+            try {
+                const input = parseConnectionInput(msg.value, allowProxyConnections);
+                if (!input) {
+                    deps.error(allowProxyConnections
+                        ? t('Enter a connection name, API type, and an HTTP or HTTPS base URL without credentials, query, or fragment.')
+                        : t('Enter a connection name and use the OpenRouter API endpoint.'));
+                    return;
+                }
+                const rawKey = (msg.value as Record<string, unknown>).apiKey;
+                if (rawKey !== undefined && rawKey !== null && typeof rawKey !== 'string') {
+                    deps.error(t('Enter a valid API key.'));
+                    return;
+                }
+                const apiKey = typeof rawKey === 'string' ? rawKey.trim() || undefined : rawKey;
+                if (msg.type === 'addConnection') await deps.addConnection?.(input, apiKey);
+                else if (msg.connectionId && deps.updateConnection) {
+                    await deps.updateConnection(msg.connectionId, input, apiKey);
+                    keySaved = !!apiKey;
+                }
+            } finally {
+                if (msg.type === 'updateConnection' && typeof msg.keySaveId === 'string') {
+                    deps.finishKeySave?.(msg.keySaveId, keySaved);
+                }
             }
-            const rawKey = (msg.value as Record<string, unknown>).apiKey;
-            if (rawKey !== undefined && rawKey !== null && typeof rawKey !== 'string') {
-                deps.error(t('Enter a valid API key.'));
-                return;
-            }
-            const apiKey = typeof rawKey === 'string' ? rawKey.trim() || undefined : rawKey;
-            if (msg.type === 'addConnection') await deps.addConnection?.(input, apiKey);
-            else if (msg.connectionId) await deps.updateConnection?.(msg.connectionId, input, apiKey);
             return;
         }
         case 'repairModelGroup':
@@ -1289,21 +1475,15 @@ export async function handlePanelMessage(msg: PanelMessage, deps: PanelDeps, all
             return;
         }
         case 'saveKey': {
-            const trimmed = String(msg.value ?? '').trim();
-            if (!trimmed) {
-                await deps.clearKey();
-                await deps.doRefresh();
-                deps.info(t('API key cleared.'));
-                return;
-            }
-            if (msg.currentKeyMasked === trimmed) {
-                return;
-            }
+            if (typeof msg.value !== 'string') return;
+            const trimmed = msg.value.trim();
+            if (!trimmed || msg.currentKeyMasked === trimmed) return;
             await deps.setKey(trimmed);
             await deps.doRefresh();
             return;
         }
         case 'saveLimit': {
+            if (!allowProxyConnections || !['gateway', 'openai-compatible'].includes(deps.connectionKind ?? '')) return;
             const input = String(msg.value ?? '').trim();
             const n = Number(input);
             if (input === '' || !Number.isFinite(n) || n < 0) {
@@ -1314,6 +1494,7 @@ export async function handlePanelMessage(msg: PanelMessage, deps: PanelDeps, all
             return;
         }
         case 'saveResetPeriod': {
+            if (!allowProxyConnections || !['gateway', 'openai-compatible'].includes(deps.connectionKind ?? '')) return;
             const value = String(msg.value);
             if (!isResetPeriod(value)) {
                 deps.error(t('Select a valid reset period.'));
@@ -1323,6 +1504,7 @@ export async function handlePanelMessage(msg: PanelMessage, deps: PanelDeps, all
             return;
         }
         case 'saveIncludeByok': {
+            if (!allowProxyConnections || !['gateway', 'openai-compatible'].includes(deps.connectionKind ?? '')) return;
             if (typeof msg.value !== 'boolean') {
                 deps.error(t('Choose whether BYOK usage counts.'));
                 return;
@@ -1332,7 +1514,7 @@ export async function handlePanelMessage(msg: PanelMessage, deps: PanelDeps, all
         }
         case 'saveShowBudgetInStatusBar': {
             if (typeof msg.value !== 'boolean') {
-                deps.error(t('Choose whether this budget appears in the status bar.'));
+                deps.error(t('Choose whether this key appears in the status bar.'));
                 return;
             }
             await saveConfig(deps, 'showBudgetInStatusBar', msg.value);

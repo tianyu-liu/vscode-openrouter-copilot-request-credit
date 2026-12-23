@@ -28,6 +28,15 @@
         },
         {
             "type": "npm",
+            "script": "preview",
+            "problemMatcher": "$tsc-watch",
+            "isBackground": true,
+            "runOptions": { "instanceLimit": 1 },
+            "label": "npm: preview",
+            "detail": "Compile, watch and serve the synthetic panel preview on port 8765"
+        },
+        {
+            "type": "npm",
             "script": "package",
             "problemMatcher": [],
             "label": "npm: package (VSIX)",

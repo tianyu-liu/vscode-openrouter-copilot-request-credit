@@ -22,7 +22,9 @@ OpenRouter connection.
 tab to paste request JSON, inspect usage, and configure its request. For OpenRouter, build the JSON at
 the [OpenRouter Request Builder](https://openrouter.ai/request-builder). Shared Settings holds the
 refresh interval, status-bar budget display mode, prompt safeguard, and output reserve. Each connection
-controls whether its budget appears beside the OpenRouter status-bar icon. Copilot's selected model group
+controls whether its queried server budget appears beside the OpenRouter status-bar icon. Direct
+OpenRouter connections do not use local estimates or local spending-limit/reset/BYOK controls; saved
+legacy fields remain preserved for dormant `gateway` and `openai-compatible` records. Copilot's selected model group
 controls request routing.
 
 The transport supports tools, image input, SSE streaming, cancellation, and thinking traces. Direct
@@ -40,16 +42,14 @@ router keep those connections inactive. Proxy transport remains covered by inter
 - Machine identifiers: package name /
   provider vendor id `openrouter-copilot-request-credit`, command ids
   `openrouterCopilot.*`, config namespace `openrouterCopilot.*`. Four former global connection settings
-  are now deprecated migration inputs;
-  the panel edits their per-connection equivalents. Migration moves the old `openrouterApiKey` into
-  an isolated SecretStorage slot.
-- This repository originated inside a private skill repository and later
-  absorbed the standalone `openrouter-key-credit-check` extension (status bar +
-  usage dashboard). The credit check is **fully merged** — do not split it back
-  out; its `openrouterCreditCheck.*` namespace was folded into
-  `openrouterCopilot.credit*`.
-- Development workspace is on the **Windows side**; the extension has no
-  platform-specific code and must stay platform-agnostic.
+  are now deprecated: `hideUnavailableModels` still has an editable per-connection equivalent in the
+  panel, while `creditLimit`, `creditResetPeriod`, and `creditIncludeByok` are retained only as
+  compatibility inputs for dormant proxy records (direct OpenRouter connections use server budgets).
+  Migration moves the old `openrouterApiKey` into an isolated SecretStorage slot.
+- The standalone `openrouter-key-credit-check` extension (status bar + usage dashboard) was absorbed
+  into this repository and is **fully merged** — do not split it back out; its
+  `openrouterCreditCheck.*` namespace was folded into `openrouterCopilot.credit*`.
+- The extension has no platform-specific code and must stay platform-agnostic.
 
 ## Commands
 
@@ -58,7 +58,7 @@ npm install          # first time (commit package-lock.json)
 npm run compile      # tsc build + typecheck (strict) → out/
 npm run watch        # tsc --watch during development
 npm test             # compile + launch the VS Code integration test runner (mocha)
-npm run preview      # compile + serve the control panel at http://127.0.0.1:8765 for browser UI review
+npm run preview      # compile, watch and serve the control panel at http://127.0.0.1:8765
 npm run preview:serve # serve only (pair with `npm run watch`); live-reloads on rebuild
 npm run package      # vsce package → openrouter-copilot-request-credit-<ver>.vsix (no marketplace publish; install from VSIX)
 ```
@@ -78,12 +78,19 @@ and the picker's model cards in a normal browser, so their markup/styles can be 
 and iterated on **without installing the VSIX or reloading the VS Code extension host**. It stubs
 the `vscode` module with a recursive proxy so `out/panel.js` can be `require`d in plain Node, strips
 the webview CSP, injects a `--vscode-*` theme shim and an `acquireVsCodeApi` stub (so tabs and
-controls work), and serves a fixed representative fixture set. `GET /` renders `renderPanelHtml`
-(Settings and representative named connection tabs); `GET /model-info` renders `buildModelInfo` for a representative catalog as the
-picker tooltip and detail line. The server re-reads `out/*.js` on every request and the page polls
-`/__mtime`, so after `tsc` (or `npm run watch`) a browser refresh shows the new build. Override the
-port with `PANEL_PREVIEW_PORT` or an argument, and edit `buildFixtures()` / `buildModelFixtures()`
-in the script to change the sample data.
+controls work), and serves synthetic fixtures. The preview-only toolbar selects the connection,
+budget scenario, theme, and a desktop or 390px iframe viewport. Actions do not save; non-password
+drafts, active tab, and scroll position survive rebuild reloads in the browser session. URL parameters
+`connection=personal|work`, `scenario=multiple|all|defaults|uncapped|unknown`, `theme=light|dark`,
+`width=desktop|narrow`, and `tab=connection|settings` provide deep links; `toolbar=0` hides the toolbar.
+`/model-info` renders representative model picker cards. The watcher rebuilds TypeScript and the page
+reloads on compiled JavaScript or fixture changes. `preview:serve` leaves compilation to another process;
+restart it after editing the preview script. Override port 8765 with `PANEL_PREVIEW_PORT` or an argument.
+For Remote SSH, the server binds only to remote loopback. To view `http://127.0.0.1:8765` in
+VS Code's integrated browser over Remote SSH, optionally enable `workbench.browser.enableRemoteProxy`
+and set `workbench.browser.dataStorage` to `"default"` in your user settings.
+For an external browser, use VS Code's Ports view to forward the port and open its forwarded URL.
+The workspace labels port 8765; customize port attributes as needed for other preview ports.
 
 **Request-dump debug hook.** The **Run Extension (dev host, request dump)** launch configuration sets
 `OPENROUTER_RC_DEBUG=1`. The Extension Development Host writes `openrouter-requests.jsonl` under that
